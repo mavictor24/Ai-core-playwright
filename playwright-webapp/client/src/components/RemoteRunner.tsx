@@ -45,6 +45,8 @@ type Meta = {
 }
 type StepsEnvelope = { version: "1.0"; meta: Meta; steps: Step[] };
 
+type VariableRecord = { label: string; text: string; isPassword?: boolean };
+
 export default function RemoteRunner() {
 
   const [loading, setLoading] = useState(false);
@@ -67,8 +69,8 @@ export default function RemoteRunner() {
   const imgRef = useRef<HTMLImageElement>(null);
   const { insightId } = useInsight();
   const [showData, setShowData] = React.useState(false);
-  const [editedData, setEditedData] = React.useState<Record<string, string>>({});
-  const [updatedData, setUpdatedData] = React.useState<Record<string, string>>({});
+  const [editedData, setEditedData] = React.useState<VariableRecord[]>([]);
+  const [updatedData, setUpdatedData] = React.useState<VariableRecord[]>([]);
   const [scriptName, setScriptName] = useState("script-1");
   const [live, setLive] = useState(false);
   const [intervalMs] = useState(1000);
@@ -87,6 +89,11 @@ export default function RemoteRunner() {
     return () => { cancelled = true; };
   }, [sessionId, live, intervalMs]);
 
+  useEffect (() => {
+    if(sessionId) return; // already have a session
+    createSession();
+  }, [sessionId]);
+
   const viewport: Viewport = {
     width: shot?.width ?? 1280,
     height: shot?.height ?? 800,
@@ -95,26 +102,13 @@ export default function RemoteRunner() {
 
   async function createSession() {
 
-    setLoading(true);
     fetchMetadata();
-    try {
-    let pixel = `Session ( paramValues = [ {"url":"${url}", "width": 1280, "height": 800, "deviceScaleFactor": 1} ] )`;
+   
+    let pixel = `Session ( )`;
     const res = await runPixel(pixel, insightId);
-    const { output } = res.pixelReturn[0] as { output: { sessionId: string; firstShot: ScreenshotResponse } };
+    const { output } = res.pixelReturn[0];
 
-    setSessionId(output['sessionId']);
-    setShot(output['firstShot']);
-    setSteps([{
-      type: "NAVIGATE",
-      url,
-      waitUntil: "networkidle",
-      viewport,
-      timestamp: Date.now()
-    } as Step]);
-  } finally {
-    setLoading(false);
-  }
-
+    setSessionId(output);
   }
 
   async function sendStep(step: Step) {
@@ -256,16 +250,17 @@ export default function RemoteRunner() {
     const name = window.prompt("Replay file (name in 'recordings' or absolute path):", scriptName) || scriptName;
     let pixel = `GetPlaywrightScriptVariables(Script="${name}");`;
     const res = await runPixel(pixel, insightId);
-    const { output } = res.pixelReturn[0] as { output: Record<string, string> };
-
-    setEditedData({ ...output });
-    setUpdatedData({ ...output });
+    const { output } = res.pixelReturn[0] as { output: VariableRecord[] };
+    console.log("Fetched variables:", output);
+    setEditedData(output);
+    setUpdatedData(output);
+    console.log("Updated variables:", editedData);
     setShowData(true);
     setScriptName(name);
   }
 
 
-  async function updatePlaywrightScript(currentDataParam?: Record<string, string>) {
+  async function updatePlaywrightScript(currentDataParam?: VariableRecord[]) {
     const currentData = currentDataParam ?? updatedData;
     if (!currentData || Object.keys(currentData).length === 0) {
       alert("No variables provided!");
@@ -470,7 +465,7 @@ export default function RemoteRunner() {
           style={{ width: 420 }}
           placeholder="Enter URL"
         />
-        <button onClick={createSession}>Open</button>
+        <button onClick={() => sendStep({ type: "NAVIGATE", url: url, waitAfterMs: 100, viewport, timestamp: Date.now() })}>Open</button>
         <button onClick={replay} disabled={!sessionId}>
           Replay (Current Steps)
         </button>
@@ -483,7 +478,7 @@ export default function RemoteRunner() {
         <button onClick={editRecording} >
           Load Recording (Edit)
         </button>
-        <button onClick={startLiveReplay} disabled={!sessionId || steps.length === 0}>
+        <button onClick={startLiveReplay}>
           Start Live Replay
         </button>
         <button onClick={() => setLive(false)} disabled={!live}>Stop Live</button>
@@ -583,9 +578,9 @@ export default function RemoteRunner() {
 
       {showData && (
         <div style={{ marginTop: 12, padding: 12, border: "1px solid #ccc", borderRadius: 8 }}>
-          <h4>Edit Replay Variables ({Object.keys(editedData).length})</h4>
+          <h4>Edit Replay Variables ({editedData.length})</h4>
 
-          {Object.keys(editedData).length === 0 ? (
+          {editedData.length === 0 ? (
             <div>No variables found.</div>
           ) : (
             <table style={{ width: "100%", borderCollapse: "collapse" }}>
@@ -596,18 +591,22 @@ export default function RemoteRunner() {
                 </tr>
               </thead>
               <tbody>
-                {Object.entries(editedData).map(([label, value]) => (
-                  <tr key={label}>
-                    <td style={{ borderBottom: "1px solid #eee", padding: 4 }}>{label}</td>
+                {editedData.map((obj) => (
+                  <tr key={obj.label}>
+                    <td style={{ borderBottom: "1px solid #eee", padding: 4 }}>{obj.label}</td>
                     <td style={{ borderBottom: "1px solid #eee", padding: 4 }}>
                       <input
                         style={{ width: "100%" }}
-                        type={value.endsWith('~pass') ? "password" : "text"} 
-                        value={value.split('~pass')[0]}
+                        type={obj.isPassword ? "password" : "text"} 
+                        value={obj.text}
                         onChange={(e) => {
                           const newValue = e.target.value;
-                          setEditedData((cur) => ({ ...cur, [label]: newValue }));
-                          setUpdatedData((cur) => ({ ...cur, [label]: newValue }));
+                          setEditedData((cur) => 
+                            cur ? cur.map(item => item.label === obj.label ? { ...item, text: newValue } : item) : []
+                          );
+                          setUpdatedData((cur) => 
+                            cur ? cur.map(item => item.label === obj.label ? { ...item, text: newValue } : item) : []
+                          );
                         }}
                       />
                     </td>
