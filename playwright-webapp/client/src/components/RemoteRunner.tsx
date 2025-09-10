@@ -1,5 +1,4 @@
 import React, { useRef, useState, useEffect } from "react";
-import { useInsight } from "@semoss/sdk-react";
 import { runPixel } from "@semoss/sdk";
 import {
   Mouse as MouseIcon,
@@ -47,33 +46,33 @@ type StepsEnvelope = { version: "1.0"; meta: Meta; steps: Step[] };
 
 type VariableRecord = { label: string; text: string; isPassword?: boolean };
 
-export default function RemoteRunner() {
+type RemoteRunnerProps = {
+  sessionId: string; 
+  metadata: Record<string, string>; 
+  insightId: string;
+}
+
+export default function RemoteRunner({ sessionId, metadata, insightId }: RemoteRunnerProps) {
 
   const [loading, setLoading] = useState(false);
   const [anchorEl, setAnchorEl] = useState<null | HTMLElement>(null);
-  const [metadata, setMetadata] = useState<Record<string, string>>({});
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
-
-
-  async function fetchMetadata() {
-    const res = await runPixel("Metadata ( )", insightId);
-    const { output } = res.pixelReturn[0]
-    setMetadata(output as Record<string, string>);
-  };
-
-  const [sessionId, setSessionId] = useState<any>();
   const [shot, setShot] = useState<ScreenshotResponse>();
   const [url, setUrl] = useState("https://example.com");
   const [steps, setSteps] = useState<Step[]>([]);
   const imgRef = useRef<HTMLImageElement>(null);
-  const { insightId } = useInsight();
   const [showData, setShowData] = React.useState(false);
   const [editedData, setEditedData] = React.useState<VariableRecord[]>([]);
   const [updatedData, setUpdatedData] = React.useState<VariableRecord[]>([]);
   const [scriptName, setScriptName] = useState("script-1");
   const [live, setLive] = useState(false);
   const [intervalMs] = useState(1000);
+
+  useEffect(() => {
+    console.log("Edited Data changed:", editedData);
+  }
+  , [editedData]);
 
   useEffect(() => {
     if (!sessionId || !live) return;
@@ -89,27 +88,11 @@ export default function RemoteRunner() {
     return () => { cancelled = true; };
   }, [sessionId, live, intervalMs]);
 
-  useEffect (() => {
-    if(sessionId) return; // already have a session
-    createSession();
-  }, [sessionId]);
-
   const viewport: Viewport = {
     width: shot?.width ?? 1280,
     height: shot?.height ?? 800,
     deviceScaleFactor: shot?.deviceScaleFactor ?? 1,
   };
-
-  async function createSession() {
-
-    fetchMetadata();
-   
-    let pixel = `Session ( )`;
-    const res = await runPixel(pixel, insightId);
-    const { output } = res.pixelReturn[0];
-
-    setSessionId(output);
-  }
 
   async function sendStep(step: Step) {
     if (!sessionId) return;
@@ -153,7 +136,7 @@ export default function RemoteRunner() {
   const [typeForm, setTypeForm] = useState({
     text: "",
     label: "",
-    pressEnter: true,
+    pressEnter: false,
     editable: false,
     isPassword: false,  
     storeValue: true,    
@@ -251,10 +234,10 @@ export default function RemoteRunner() {
     let pixel = `GetPlaywrightScriptVariables(Script="${name}");`;
     const res = await runPixel(pixel, insightId);
     const { output } = res.pixelReturn[0] as { output: VariableRecord[] };
-    console.log("Fetched variables:", output);
+
+    console.log("Fetched Variables:", output);
     setEditedData(output);
     setUpdatedData(output);
-    console.log("Updated variables:", editedData);
     setShowData(true);
     setScriptName(name);
   }
@@ -465,7 +448,7 @@ export default function RemoteRunner() {
           style={{ width: 420 }}
           placeholder="Enter URL"
         />
-        <button onClick={() => sendStep({ type: "NAVIGATE", url: url, waitAfterMs: 100, viewport, timestamp: Date.now() })}>Open</button>
+        <button disabled={!sessionId} onClick={() => sendStep({ type: "NAVIGATE", url: url, waitAfterMs: 100, viewport, timestamp: Date.now() })}>Open</button>
         <button onClick={replay} disabled={!sessionId}>
           Replay (Current Steps)
         </button>
@@ -478,7 +461,7 @@ export default function RemoteRunner() {
         <button onClick={editRecording} >
           Load Recording (Edit)
         </button>
-        <button onClick={startLiveReplay}>
+        <button onClick={startLiveReplay} disabled={!sessionId}>
           Start Live Replay
         </button>
         <button onClick={() => setLive(false)} disabled={!live}>Stop Live</button>
@@ -601,11 +584,12 @@ export default function RemoteRunner() {
                         value={obj.text}
                         onChange={(e) => {
                           const newValue = e.target.value;
+                          console.log("Edited Data:", editedData);
                           setEditedData((cur) => 
-                            cur ? cur.map(item => item.label === obj.label ? { ...item, text: newValue } : item) : []
+                            cur.map(item => item.label === obj.label ? { ...item, text: newValue } : item)
                           );
                           setUpdatedData((cur) => 
-                            cur ? cur.map(item => item.label === obj.label ? { ...item, text: newValue } : item) : []
+                            cur.map(item => item.label === obj.label ? { ...item, text: newValue } : item)
                           );
                         }}
                       />
@@ -685,15 +669,7 @@ export default function RemoteRunner() {
               </Menu>
             </>
           )}
-          <FormControlLabel
-            control={
-              <Checkbox
-                checked={typeForm.pressEnter}
-                onChange={(e) => setTypeForm((cur) => ({ ...cur, pressEnter: e.target.checked }))}
-              />
-            }
-            label="Press Enter after typing"
-          />
+
           <FormControlLabel
             control={
               <Checkbox
@@ -734,6 +710,15 @@ export default function RemoteRunner() {
             label="Store Value"
         />
        
+       <FormControlLabel
+            control={
+              <Checkbox
+                checked={typeForm.pressEnter}
+                onChange={(e) => setTypeForm((cur) => ({ ...cur, pressEnter: e.target.checked }))}
+              />
+            }
+            label="Press Enter after typing"
+          />
 
         </DialogContent>
         <DialogActions>
