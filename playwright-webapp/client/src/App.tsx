@@ -4,13 +4,14 @@ import { Env } from '@semoss/sdk/react';
 import { runPixel } from "@semoss/sdk";
 import { useInsight } from "@semoss/sdk-react";
 import { useEffect, useState } from 'react';
-import { CircularProgress } from '@mui/material';
+import { Alert, CircularProgress } from '@mui/material';
 
 function App() {
 
   const { insightId } = useInsight();
   const [metadata, setMetadata] = useState<Record<string, string>>({});
   const [sessionId, setSessionId] = useState<string>("");
+  const [error, setError] = useState<string | null>(null);
   
   Env.update({
     MODULE: process.env.MODULE || '',
@@ -19,6 +20,7 @@ function App() {
   });
   
   useEffect( () => { const init = async() => {
+    try{
     fetchMetadata();
    
     let pixel = `Session ( )`;
@@ -27,7 +29,11 @@ function App() {
     console.log("Session ID:", output);
 
     setSessionId(output as string);
-    };
+    } catch(e: any){
+      console.error("Error initializing session:", e);
+      setError(e.message || "Unknown error");
+    }
+  };
     init();
 }, [] );
 
@@ -37,6 +43,14 @@ async function fetchMetadata() {
     setMetadata(output as Record<string, string>);
     console.log("Metadata:", output);
   };
+
+  if(error) {
+    return (
+      <div>
+        <Alert severity="error">{error}</Alert>
+      </div>
+    )
+  }
 
   if(!sessionId) return (
     <div>
