@@ -25,6 +25,7 @@ import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
 import com.microsoft.playwright.PlaywrightException;
 import com.microsoft.playwright.options.WaitUntilState;
+import com.microsoft.playwright.options.Cookie;
 
 import prerna.auth.AccessToken;
 import prerna.auth.User;
@@ -37,12 +38,12 @@ import prerna.sablecc2.om.nounmeta.NounMetadata;
 
 public class PlaywrightReactor extends AbstractReactor {
 	
-//	private final static String REACTOR_DESCRIPTION = "Record and replay flow using playwright";
 	private static final Logger classLogger = LogManager.getLogger(PlaywrightReactor.class);
 
 	private final Playwright pw = Playwright.create();
     private Browser browser;
     Path recordingsDir;
+    Path sessionsDir;
     private final ObjectMapper json = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
     private final static Map<String, Session> sessions = new ConcurrentHashMap<>();
 
@@ -63,7 +64,8 @@ public class PlaywrightReactor extends AbstractReactor {
 	            new BrowserType.LaunchOptions().setHeadless(true));
 	                    
 		recordingsDir = initRecordingsDir();
-		
+        sessionsDir = initSessionsDir(); 
+
 		String endpoint = this.keyValue.get(this.keysToGet[0]);
 		String sessionId = this.keyValue.get(this.keysToGet[1]);
     	Map<String, Object> paramValues = getMap();
@@ -96,65 +98,98 @@ public class PlaywrightReactor extends AbstractReactor {
             return new NounMetadata(executeStep(sessionId, step), PixelDataType.MAP);
 		case "metadata":
 			return new NounMetadata(getMetadata(), PixelDataType.MAP);
+        case "extractSession":
+            SessionDataResponse sessionData = extractSessionData(sessionId);
+            Path savedFile = saveSessionToFile(sessionData);
+            
+            Map<String, Object> response = new HashMap<>();
+            response.put("sessionData", sessionData);
+            response.put("savedFile", savedFile.getFileName().toString());
+            response.put("filePath", savedFile.toString());
+            return new NounMetadata(response, PixelDataType.MAP);
+        case "createSessionFromFile":
+            try {
+                String fileName = paramValues.get("fileName").toString();
+                String targetUrl = paramValues.containsKey("url") ? paramValues.get("url").toString() : null;
+                
+                SessionDataResponse savedSession = loadSessionFromFile(fileName);
+                
+                if (!"SUCCESS".equals(savedSession.status())) {
+                    return new NounMetadata(new CreateResult(null, null), PixelDataType.MAP);
+                }
+                
+                ExtendedCreateSessionRequest createRequest = new ExtendedCreateSessionRequest(
+                    targetUrl != null ? targetUrl : savedSession.url(),
+                    savedSession.viewportInfo() != null ? savedSession.viewportInfo().width() : null,
+                    savedSession.viewportInfo() != null ? savedSession.viewportInfo().height() : null,
+                    savedSession.viewportInfo() != null ? savedSession.viewportInfo().devicePixelRatio() : null,
+                    savedSession.cookies(),
+                    savedSession.localStorageData(),
+                    savedSession.sessionStorageData(),
+                    savedSession.userAgent()
+                );
+                
+                return new NounMetadata(createAndOpenWithData(createRequest, savedSession.sessionId()), PixelDataType.MAP);
+                
+            } catch (Exception e) {
+                classLogger.error("Failed to create session from file", e);
+                throw new RuntimeException("Session creation from file failed", e);
+            }    
 		default:
             return new NounMetadata(true, PixelDataType.BOOLEAN);    
 		}
 
 	}
-	
-    static class Session {
-        final BrowserContext ctx;
-        final Page page;
-        StepsEnvelope history = new StepsEnvelope("1.0", new java.util.ArrayList<>());
 
-        Session(BrowserContext ctx, Page page) {
-            this.ctx = ctx; this.page = page;
-        }
-    }
-	
 	private Path initRecordingsDir() {
         try {
-            // Try: folder next to the running JAR (or target/classes when in IDE)
-            //Path jarDir = Paths.get(System.getProperty("user.dir"));
-            
             Path dir = Path.of(AssetUtility.getProjectAssetsFolder(this.insight.getContextProjectName(), this.insight.getContextProjectId()), "recordings");
 
             Files.createDirectories(dir); // creates recordings folder
             return dir;
         } catch (Exception ignore) {
-            // Fallback: working dir ./recordings
             throw new RuntimeException("Cannot create recordings dir", ignore);
         }
     }
-	
-	public record ScreenshotResponse(String base64Png, int width, int height, double deviceScaleFactor) {}
-	public enum StepType { NAVIGATE, CLICK, TYPE, SCROLL, WAIT }
-	public record Coords(int x, int y) {}
-	public record Viewport(int width, int height, double deviceScaleFactor) {}
-	public record Step(
-	        StepType type,
-	        String url,                 // for NAVIGATE
-	        Coords coords,              // for CLICK/TYPE/SCROLL
-	        String text,                // for TYPE
-	        Boolean pressEnter,         // for TYPE
-	        Integer deltaY,             // for SCROLL
-	        String waitUntil,           // for NAVIGATE
-	        Integer waitAfterMs,        // generic wait after action
-	        Viewport viewport,          // viewport the coords were computed against
-	        Long timestamp,
-            String label
-	) {}
+
+	private Path initSessionsDir() {
+        try {
+            Path dir = Path.of(AssetUtility.getProjectAssetsFolder(this.insight.getContextProjectName(), this.insight.getContextProjectId()), "sessions");
+            Files.createDirectories(dir); // creates sessions folder
+            return dir;
+        } catch (Exception ignore) {
+            throw new RuntimeException("Cannot create sessions dir", ignore);
+        }
+    }
 	public record ExecuteStepsRequest(StepsEnvelope steps) {}
-	public record StepsEnvelope(String version, List<Step> steps) {}
 	
     private Session get(String id) {
-        Session s = sessions.get(id);
+        Session s = SessionReactor.sessions.get(id);  // Look in SessionReactor's map
         if (s == null) throw new RuntimeException("Unknown session: " + id);
         return s;
     }
     public record CreateResult(String sessionId, ScreenshotResponse firstShot) {}
     public record CreateSessionRequest(String url, Integer width, Integer height, Double deviceScaleFactor) {}
-
+    public record ViewportInfo(int width, int height, double devicePixelRatio) {}
+    public record SessionDataResponse(
+        String sessionId, String url, String title, List<SerializableCookie> cookies,
+        Object localStorageData, Object sessionStorageData, ViewportInfo viewportInfo,
+        String userAgent, StepsEnvelope history, long timestamp, String status, String error
+    ) {} 
+    
+    public record SessionInjectionRequest(
+        String url, List<SerializableCookie> cookies, Object localStorageData, Object sessionStorageData,
+        ViewportInfo viewportInfo, String userAgent
+    ) {}
+    public record SessionInjectionResponse(
+        String sessionId, String currentUrl, String status, String error, long timestamp
+    ) {}
+    public record ExtendedCreateSessionRequest(
+        String url, Integer width, Integer height, Double deviceScaleFactor,
+        List<SerializableCookie> cookies, Object localStorageData, Object sessionStorageData, String userAgent
+    ) {}
+    
+    
     private CreateResult createAndOpen(CreateSessionRequest req) {
         int width  = req.width()  != null ? req.width()  : 1280;
         int height = req.height() != null ? req.height() : 800;
@@ -177,7 +212,6 @@ public class PlaywrightReactor extends AbstractReactor {
         String id = UUID.randomUUID().toString();
         sessions.put(id, s);
 
-        // record NAVIGATE step if provided
         if (req.url() != null && !req.url().isBlank()) {
             s.history.steps().add(new Step(
                     StepType.NAVIGATE, req.url(), null, null, null, null, "networkidle", 0,
@@ -187,7 +221,7 @@ public class PlaywrightReactor extends AbstractReactor {
 
         return new CreateResult(id, screenshot(id));
     }
-	
+  
 	private ScreenshotResponse screenshot(String sessionId) {
         Session s = get(sessionId);
         byte[] buf = s.page.screenshot(new Page.ScreenshotOptions().setFullPage(false));
@@ -351,7 +385,241 @@ public class PlaywrightReactor extends AbstractReactor {
         StepsEnvelope env = loadStepsFromFile(nameOrPath);
         return replay(sessionId, env); // your existing deterministic replay
     }
+    private void injectStorage(Page page, Object storageData, String storageType) {
+        try {
+            String dataJson = json.writeValueAsString(storageData);
+            String script = String.format(
+                "(function() {" +
+                "  const data = %s;" +
+                "  let count = 0;" +
+                "  for (const [key, value] of Object.entries(data)) {" +
+                "    %s.setItem(key, value);" +
+                "    count++;" +
+                "  }" +
+                "  return count;" +
+                "})()",
+                dataJson, storageType
+            );
+            Object result = page.evaluate(script);
+            classLogger.info("Injected {} {} items", result, storageType);
+        } catch (Exception e) {
+            classLogger.error("Failed to inject {} data", storageType, e);
+        }
+    }	
+
+    private CreateResult createAndOpenWithData(ExtendedCreateSessionRequest req, String originalSessionId) {
+        int width = req.width() != null ? req.width() : 1280;
+        int height = req.height() != null ? req.height() : 800;
+        double dpr = req.deviceScaleFactor() != null ? req.deviceScaleFactor() : 1.0;
+
+        // Create context
+        Browser.NewContextOptions ctxOps = new Browser.NewContextOptions()
+                .setViewportSize(width, height)
+                .setDeviceScaleFactor(dpr);
+        
+        if (req.userAgent() != null) {
+            ctxOps.setUserAgent(req.userAgent());
+        }
+
+        BrowserContext ctx = browser.newContext(ctxOps);
+        ctx.setDefaultTimeout(60_000);
+        ctx.setDefaultNavigationTimeout(60_000);
+        
+        // Add cookies before page creation
+        if (req.cookies() != null && !req.cookies().isEmpty()) {
+            List<com.microsoft.playwright.options.Cookie> playwrightCookies = req.cookies().stream()
+                .map(SerializableCookie::toPlaywrightCookie)
+                .toList();
+            ctx.addCookies(playwrightCookies);
+        }
+        
+        Page page = ctx.newPage();
+
+        // Navigate
+        if (req.url() != null && !req.url().isBlank()) {
+            page.navigate(req.url(), new Page.NavigateOptions().setWaitUntil(WaitUntilState.NETWORKIDLE));
+            
+            // Inject storage data after navigation
+            if (req.localStorageData() != null) {
+                injectStorage(page, req.localStorageData(), "localStorage");
+            }
+            
+            if (req.sessionStorageData() != null) {
+                injectStorage(page, req.sessionStorageData(), "sessionStorage");
+            }
+            
+            // Reload if we injected data
+            if (req.localStorageData() != null || req.sessionStorageData() != null) {
+                page.reload();
+                page.waitForLoadState();
+            }
+        } else {
+            throw new IllegalArgumentException("URL is blank, please enter a valid url to start the session");
+        }
+
+        // Create session with session ID from the file
+        Session s = new Session(ctx, page);
+        String sessionId = originalSessionId; // Use the original session ID from the file
+        
+        // Store the session with its ID
+        sessions.put(sessionId, s);
+        SessionReactor.sessions.put(sessionId, s);
+
+        // Record NAVIGATE step
+        if (req.url() != null && !req.url().isBlank()) {
+            s.history.steps().add(new Step(
+                    StepType.NAVIGATE, req.url(), null, null, null, null, "networkidle", 0,
+                    new Viewport(width, height, dpr), System.currentTimeMillis(), null
+            ));
+        }
+        
+        classLogger.info("Restored session from file with original ID: {}", sessionId);
+        
+        return new CreateResult(sessionId, screenshot(sessionId));
+    }
     
+    	
+    public SessionDataResponse extractSessionData(String sessionId) {
+        try {
+            Session session = get(sessionId);
+            
+            // Extract cookies
+            List<Cookie> playwrightCookies = session.page.context().cookies();
+            List<SerializableCookie> serializableCookies = playwrightCookies.stream()
+                .map(SerializableCookie::from)
+                .toList();
+
+            // Extract localStorage data
+            Object localStorageData = session.page.evaluate(
+                "() => { return Object.fromEntries(Object.entries(localStorage)); }"
+            );
+            
+            // Extract sessionStorage data  
+            Object sessionStorageData = session.page.evaluate(
+                "() => { return Object.fromEntries(Object.entries(sessionStorage)); }"
+            );
+            
+            // Get current state
+            String currentUrl = session.page.url();
+            String title = session.page.title();
+            var viewport = session.page.viewportSize();
+            
+            // Get user agent
+            String userAgent = (String) session.page.evaluate("() => navigator.userAgent");
+            
+            return new SessionDataResponse(
+                sessionId,
+                currentUrl,
+                title,
+                serializableCookies,
+                localStorageData,
+                sessionStorageData,
+                new ViewportInfo(viewport.width, viewport.height, 
+                    ((Number) session.page.evaluate("() => window.devicePixelRatio || 1.0")).doubleValue()),
+                userAgent,
+                session.history, 
+                System.currentTimeMillis(),
+                "SUCCESS",
+                null
+            );
+            
+        } catch (Exception e) {
+            classLogger.error("Failed to extract session data for session: " + sessionId, e);
+            return new SessionDataResponse(
+                sessionId, null, null, null, null, null, null, null, null,
+                System.currentTimeMillis(), "ERROR", e.getMessage()
+            );
+        }
+    }
+    
+    public SessionInjectionResponse injectSessionIntoExisting(String sessionId, SessionInjectionRequest request) {
+        try {
+            Session session = get(sessionId);
+            Page page = session.page;
+            
+            // Navigate to target URL if different
+            if (request.url() != null && !request.url().equals(page.url())) {
+                page.navigate(request.url());
+            }
+            
+            if (request.cookies() != null && !request.cookies().isEmpty()) {
+                List<Cookie> playwrightCookies = request.cookies().stream()
+                    .map(SerializableCookie::toPlaywrightCookie)
+                    .toList();
+                session.page.context().addCookies(playwrightCookies);
+            }
+
+            // Inject storage data
+            if (request.localStorageData() != null) {
+                injectStorage(page, request.localStorageData(), "localStorage");
+            }
+            
+            if (request.sessionStorageData() != null) {
+                injectStorage(page, request.sessionStorageData(), "sessionStorage");
+            }
+            
+            // Set viewport if provided
+            if (request.viewportInfo() != null) {
+                page.setViewportSize(request.viewportInfo().width(), request.viewportInfo().height());
+            }
+            
+            // Reload to ensure data takes effect
+            page.reload();
+            page.waitForLoadState();
+            
+            return new SessionInjectionResponse(
+                sessionId, page.url(), "SUCCESS", null, System.currentTimeMillis()
+            );
+            
+        } catch (Exception e) {
+            classLogger.error("Failed to inject session data for session: " + sessionId, e);
+            return new SessionInjectionResponse(
+                sessionId, null, "ERROR", e.getMessage(), System.currentTimeMillis()
+            );
+        }
+    }
+    
+    public Path saveSessionToFile(SessionDataResponse sessionData) {
+        String base = "session-" + timestamp();
+        Path file = sessionsDir.resolve(base.endsWith(".json") ? base : (base + ".json"));
+        boolean overwrite = false;
+        try {
+            if (!overwrite && Files.exists(file)) {
+                String nameWithoutExt = base.endsWith(".json") ? 
+                    base.substring(0, base.length() - 5) : base;
+                file = sessionsDir.resolve(nameWithoutExt + "-" + timestamp() + ".json");
+            }
+            json.writeValue(file.toFile(), sessionData);
+            classLogger.info("Saved session data to file: " + file);
+            return file;
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to save session to: " + file, e);
+        }
+    }
+
+    public List<String> listSessions() {
+        try (var stream = Files.list(sessionsDir)) {
+            return stream.filter(p -> p.getFileName().toString().endsWith(".json"))
+                    .map(p -> p.getFileName().toString())
+                    .sorted()
+                    .toList();
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to list sessions", e);
+        }
+    }
+
+    public SessionDataResponse loadSessionFromFile(String nameOrPath) {
+        Path file = nameOrPath.contains(FileSystems.getDefault().getSeparator())
+                ? Paths.get(nameOrPath)
+                : sessionsDir.resolve(nameOrPath.endsWith(".json") ? nameOrPath : nameOrPath + ".json");
+    
+        try {
+            return json.readValue(file.toFile(), SessionDataResponse.class);
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to read session from: " + file, e);
+        }
+    }    
+ 
 	@SuppressWarnings("unchecked")
 	private Map<String, Object> getMap() {
         GenRowStruct mapGrs = this.store.getNoun(ReactorKeysEnum.PARAM_VALUES_MAP.getKey());

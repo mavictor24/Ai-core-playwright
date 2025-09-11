@@ -121,7 +121,7 @@ export default function RemoteRunner() {
   type Mode = "click" | "type" | "scroll";
   const [mode, setMode] = useState<Mode>("click");
 
-  const [scrollConfig, setScrollConfig] = useState({
+  const [scrollConfig] = useState({
     deltaY: 400,
   });
 
@@ -133,6 +133,38 @@ export default function RemoteRunner() {
     pressEnter: true,
     editable: false,
   });
+
+//const [extractedSessionData, setExtractedSessionData] = useState(null);
+
+  const handleExtractClick = async () => {
+    try {
+      const result: any = await extractSession(sessionId);
+      //setExtractedSessionData(result);
+      alert(`Session extracted! Status: ${result.status}`);
+    } catch (error) {
+      console.error("Extract failed:", error);
+      alert("Failed to extract session");
+    }
+  };
+
+  const handleInjectClick = async () => {
+    const targetfile = prompt("Enter file name:");
+    if (!targetfile) return;
+  
+    setLoading(true);
+    try {
+      const result: any = await injectSession(targetfile);
+      
+      setSessionId(result.sessionId);
+      setShot(result.firstShot);
+      
+    } catch (error) {
+      console.error("Inject failed:", error);
+      alert("Failed to inject session");
+    } finally {
+      setLoading(false);
+    }
+  };
 
   async function handleClick(e: React.MouseEvent<HTMLImageElement, MouseEvent>) {
     if (!shot) return;
@@ -302,6 +334,23 @@ export default function RemoteRunner() {
       alert("Failed to save session");
     }
   }
+
+  const extractSession = async (sessionId: string) => {
+    const pixel = `Playwright ( endpoint = [ "extractSession" ], sessionId = "${sessionId}" )`;
+    const res = await runPixel(pixel, insightId);
+    return res.pixelReturn[0].output;
+  };
+  
+  const injectSession = async (fileName: any) => {
+    const pixel = `Playwright(endpoint = ["createSessionFromFile"], paramValues = [{"fileName": "${fileName}"}]);`;
+    const res = await runPixel(pixel, insightId);
+    
+    const output = res.pixelReturn[0].output as any;
+    return {
+      sessionId: output.sessionId,
+      firstShot: output.firstShot
+    };
+  };
   
   return (
     <div style={{ padding: 16 }}>
@@ -408,6 +457,12 @@ export default function RemoteRunner() {
         </button>
         <button onClick={editRecording} >
           Load Recording (Edit)
+        </button>
+        <button onClick={() => handleExtractClick()} >
+          Extract Session
+        </button>
+        <button onClick={() => handleInjectClick()}>
+          Inject Session  
         </button>
         <span>Steps: {steps.length}</span>
       </div>

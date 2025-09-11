@@ -1,5 +1,7 @@
 
 import java.util.Map;
+import java.util.List;
+import prerna.sablecc2.om.GenRowStruct;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -25,12 +27,28 @@ public class PatchSessionMetaReactor extends AbstractReactor{
 		organizeKeys();
 	    ObjectMapper json = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
 		String sessionId = this.keyValue.get(this.keysToGet[0]);
-		Map<String, Object> paramValues = Utility.getMap(this.store, this.curRow);
+		Map<String, Object> paramValues = getMap();
 		
 		MetaPatch patch = json.convertValue(paramValues, MetaPatch.class);
 		
 		return new NounMetadata(updateSessionMeta(sessionId, patch), PixelDataType.MAP);
 	}
+
+	@SuppressWarnings("unchecked")
+	public Map<String, Object> getMap() {
+        GenRowStruct mapGrs = store.getNoun(ReactorKeysEnum.PARAM_VALUES_MAP.getKey());
+        if(mapGrs != null && !mapGrs.isEmpty()) {
+            List<NounMetadata> mapInputs = mapGrs.getNounsOfType(PixelDataType.MAP);
+            if(mapInputs != null && !mapInputs.isEmpty()) {
+                return (Map<String, Object>) mapInputs.get(0).getValue();
+            }
+        }
+        List<NounMetadata> mapInputs = this.curRow.getNounsOfType(PixelDataType.MAP);
+        if(mapInputs != null && !mapInputs.isEmpty()) {
+            return (Map<String, Object>) mapInputs.get(0).getValue();
+        }
+        return null;
+    }
 	
     public RecordingMeta updateSessionMeta(String sessionId, MetaPatch patch) {
         Session s = SessionReactor.get(sessionId);

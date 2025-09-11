@@ -21,6 +21,8 @@ import prerna.sablecc2.om.ReactorKeysEnum;
 import prerna.sablecc2.om.nounmeta.NounMetadata;
 import prerna.util.AssetUtility;
 import prerna.util.Utility;
+import prerna.sablecc2.om.GenRowStruct;
+
 
 
 public class ReplayFromFileReactor extends AbstractReactor {
@@ -41,10 +43,26 @@ public class ReplayFromFileReactor extends AbstractReactor {
 	@Override
 	public NounMetadata execute() {
 		organizeKeys();
-    	Map<String, Object> paramValues = Utility.getMap(this.store, this.curRow);
+    	Map<String, Object> paramValues = getMap();
 	    
         return new NounMetadata(replayFromFile(paramValues.get("name").toString()), PixelDataType.MAP);
 	}
+
+    @SuppressWarnings("unchecked")
+	public Map<String, Object> getMap() {
+        GenRowStruct mapGrs = store.getNoun(ReactorKeysEnum.PARAM_VALUES_MAP.getKey());
+        if(mapGrs != null && !mapGrs.isEmpty()) {
+            List<NounMetadata> mapInputs = mapGrs.getNounsOfType(PixelDataType.MAP);
+            if(mapInputs != null && !mapInputs.isEmpty()) {
+                return (Map<String, Object>) mapInputs.get(0).getValue();
+            }
+        }
+        List<NounMetadata> mapInputs = this.curRow.getNounsOfType(PixelDataType.MAP);
+        if(mapInputs != null && !mapInputs.isEmpty()) {
+            return (Map<String, Object>) mapInputs.get(0).getValue();
+        }
+        return null;
+    }
 	
     public ScreenshotResponse replayFromFile(String nameOrPath) {
         StepsEnvelope env = loadStepsFromFile(nameOrPath);

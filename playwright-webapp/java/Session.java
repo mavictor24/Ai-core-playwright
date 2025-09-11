@@ -3,7 +3,7 @@ import com.microsoft.playwright.Page;
 
 public class Session {
 	
-	private final BrowserContext ctx;
+	public final BrowserContext ctx;
     final Page page;
     StepsEnvelope history = new StepsEnvelope("1", newMeta(""), new java.util.ArrayList<>());
 

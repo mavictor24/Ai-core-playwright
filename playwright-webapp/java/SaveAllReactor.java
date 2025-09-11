@@ -6,11 +6,13 @@ import prerna.util.Utility;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.List;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import prerna.sablecc2.om.PixelDataType;
 import prerna.sablecc2.om.ReactorKeysEnum;
+import prerna.sablecc2.om.GenRowStruct;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -32,7 +34,7 @@ public class SaveAllReactor extends AbstractReactor {
 	@Override
 	public NounMetadata execute() {
 		organizeKeys();
-    	Map<String, Object> paramValues = Utility.getMap(this.store, this.curRow);
+    	Map<String, Object> paramValues = getMap();
 
 		String sessionId = this.keyValue.get(this.keysToGet[0]);
 		String name = this.keyValue.get(this.keysToGet[1]);
@@ -41,6 +43,22 @@ public class SaveAllReactor extends AbstractReactor {
 		return new NounMetadata(saveAllToFile(sessionId,
 				name, stepsEnvelope), PixelDataType.MAP);
 	}
+
+    @SuppressWarnings("unchecked")
+	public Map<String, Object> getMap() {
+        GenRowStruct mapGrs = store.getNoun(ReactorKeysEnum.PARAM_VALUES_MAP.getKey());
+        if(mapGrs != null && !mapGrs.isEmpty()) {
+            List<NounMetadata> mapInputs = mapGrs.getNounsOfType(PixelDataType.MAP);
+            if(mapInputs != null && !mapInputs.isEmpty()) {
+                return (Map<String, Object>) mapInputs.get(0).getValue();
+            }
+        }
+        List<NounMetadata> mapInputs = this.curRow.getNounsOfType(PixelDataType.MAP);
+        if(mapInputs != null && !mapInputs.isEmpty()) {
+            return (Map<String, Object>) mapInputs.get(0).getValue();
+        }
+        return null;
+    }
 	
 	public String saveAllToFile(String sessionId, String name, StepsEnvelope body) {
         // Build meta with timestamps
