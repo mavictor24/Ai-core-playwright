@@ -135,6 +135,42 @@ public class RemoteController {
         return Map.of("file", file.toAbsolutePath().toString());
     }
 
+    @PostMapping("/{sessionId}/review/init")
+    public ReviewState reviewInit(
+            @PathVariable String sessionId,
+            @RequestBody StepsEnvelopeWrapper body,
+            @RequestParam(defaultValue = "true") boolean resetContext
+    ) { return svc.reviewInit(sessionId, body.steps(), resetContext); }
+
+    @GetMapping("/{sessionId}/review/peek")
+    public SessionService.ReviewPeekResponse reviewPeek(@PathVariable String sessionId) {
+        return svc.reviewPeek(sessionId);
+    }
+
+    @PostMapping("/{sessionId}/review/apply")
+    public SessionService.ReviewPeekResponse reviewApply(
+            @PathVariable String sessionId,
+            @RequestParam(defaultValue = "UNTIL_NAV") String mode,
+            @RequestBody(required = false) Map<Integer, String> typeEdits
+    ) { return svc.reviewApply(sessionId, mode, typeEdits); }
+
+    @PostMapping("/{sessionId}/review/skip")
+    public ReviewState reviewSkip(@PathVariable String sessionId) {
+        return svc.reviewSkip(sessionId);
+    }
+
+    @PostMapping("/{sessionId}/review/insert")
+    public ReviewState reviewInsert(
+            @PathVariable String sessionId,
+            @RequestParam int at,
+            @RequestBody Step newStep
+    ) { return svc.reviewInsert(sessionId, at, newStep); }
+
+    @PatchMapping("/{sessionId}/review/step/{index}")
+    public ReviewState reviewPatchStep(
+            @PathVariable String sessionId, @PathVariable int index, @RequestBody Step patched
+    ) { return svc.reviewPatchStep(sessionId, index, patched); }
+
 
 }
 

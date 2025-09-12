@@ -57,6 +57,7 @@ public class SessionService {
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
 
     public record CreateResult(String sessionId, ScreenshotResponse firstShot) {}
+    private final Map<String, ReviewState> reviews = new ConcurrentHashMap<>();
 
     public CreateResult createAndOpen(CreateSessionRequest req) {
         int width  = req.width()  != null ? req.width()  : 1280;
@@ -608,6 +609,128 @@ public class SessionService {
         } catch (Exception e) {
             throw new RuntimeException("Failed to save envelope to: " + file, e);
         }
+    }
+
+    private boolean isCheckpoint(Step st) {
+        return st.type() == StepType.NAVIGATE;
+    }
+
+    private boolean clickCausedNavigation(Page page, String beforeUrl) {
+        try {
+            page.waitForURL(u -> !u.equals(beforeUrl),
+                    new Page.WaitForURLOptions().setTimeout(2000)); // short, non-blocking-ish
+            return true;
+        } catch (PlaywrightException e) {
+            return false;
+        }
+    }
+    public ReviewState reviewInit(String sessionId, StepsEnvelope steps, boolean resetContext) {
+        // Optionally reset the context so review starts clean:
+        if (resetContext) {
+            Session old = get(sessionId);
+            old.ctx.close();
+            // match viewport of first step
+            Viewport vp = steps.steps().get(0).viewport();
+            BrowserContext ctx = browser.newContext(new Browser.NewContextOptions()
+                    .setViewportSize(vp.width(), vp.height())
+                    .setDeviceScaleFactor(vp.deviceScaleFactor()));
+            Page page = ctx.newPage();
+            sessions.put(sessionId, new Session(ctx, page));
+        }
+        ReviewState rs = new ReviewState();
+        rs.plan = steps;
+        rs.index = 0;
+        rs.running = false;
+        rs.currentUrl = get(sessionId).page.url();
+        reviews.put(sessionId, rs);
+        // (Optional) execute initial NAVIGATE if your first step is NAVIGATE:
+        return rs;
+    }
+
+    public static record ReviewPeekResponse(
+            int index, int total, Step current,
+            java.util.List<Step> pageChunk, ScreenshotResponse screenshot, String url
+    ) {}
+
+    public ReviewPeekResponse reviewPeek(String sessionId) {
+        Session s = get(sessionId);
+        ReviewState rs = reviews.get(sessionId);
+        Step cur = rs.plan.steps().get(rs.index);
+        // Gather TYPE steps until next checkpoint to present editable inputs:
+        var chunk = new java.util.ArrayList<Step>();
+        for (int i = rs.index; i < rs.plan.steps().size(); i++) {
+            Step st = rs.plan.steps().get(i);
+            if (i > rs.index && isCheckpoint(st)) break;
+            chunk.add(st);
+            if (st.type() == StepType.NAVIGATE) break;
+        }
+        ScreenshotResponse shot = screenshot(sessionId);
+        return new ReviewPeekResponse(rs.index, rs.total(), cur, chunk, shot, s.page.url());
+    }
+
+    public ReviewPeekResponse reviewApply(String sessionId, String mode,
+                                          java.util.Map<Integer, String> typeEdits // map of absolute stepIndex -> new text
+    ) {
+        Session sess = get(sessionId);
+        ReviewState rs = reviews.get(sessionId);
+        var steps = rs.plan.steps();
+
+        // Apply edits (only TYPE) *in memory*:
+        if (typeEdits != null && !typeEdits.isEmpty()) {
+            for (var e : typeEdits.entrySet()) {
+                int idx = e.getKey();
+                if (idx >=0 && idx < steps.size()) {
+                    Step st = steps.get(idx);
+                    if (st.type() == StepType.TYPE) {
+                        steps.set(idx, new Step(
+                                st.type(), st.url(), st.coords(), e.getValue(), st.pressEnter(),
+                                st.deltaY(), st.waitUntil(), st.waitAfterMs(),
+                                st.viewport(), st.timestamp(), st.label()  // include label if your Step supports it
+                        ));
+                    }
+                }
+            }
+        }
+
+        int start = rs.index;
+        int end = start;
+
+        if ("SINGLE".equalsIgnoreCase(mode)) {
+            applyStep(sess, steps.get(end));
+            end++;
+        } else { // UNTIL_NAV
+            String before = sess.page.url();
+            while (end < steps.size()) {
+                Step st = steps.get(end);
+                applyStep(sess, st);
+                end++;
+                if (st.type() == StepType.NAVIGATE) break;
+                if (st.type() == StepType.CLICK && clickCausedNavigation(sess.page, before)) break;
+            }
+        }
+
+        rs.index = Math.min(end, steps.size() - 1);
+        rs.currentUrl = sess.page.url();
+        return reviewPeek(sessionId); // peek next step & screenshot
+    }
+
+    public ReviewState reviewSkip(String sessionId) {
+        ReviewState rs = reviews.get(sessionId);
+        rs.index = Math.min(rs.index + 1, rs.total() - 1);
+        return rs;
+    }
+
+    public ReviewState reviewInsert(String sessionId, int atIndex, Step newStep) {
+        ReviewState rs = reviews.get(sessionId);
+        rs.plan.steps().add(atIndex, newStep);
+        if (atIndex <= rs.index) rs.index++; // keep cursor on same logical item
+        return rs;
+    }
+
+    public ReviewState reviewPatchStep(String sessionId, int index, Step patched) {
+        ReviewState rs = reviews.get(sessionId);
+        rs.plan.steps().set(index, patched);
+        return rs;
     }
 
 }

@@ -1,6 +1,7 @@
 // src/components/RemoteRunner.tsx
-import React, { useRef, useState, useEffect } from "react";
+import React, { useEffect, useState } from "react";
 
+/** ---------- Types shared with backend ---------- */
 type SelectionResult = {
   label?: string | null;
   text: string;
@@ -10,11 +11,10 @@ type SelectionResult = {
   href?: string | null;
   timestamp: number;
 };
-
 type SelectionsResponse = { items: SelectionResult[] };
 
 type ScreenshotResponse = {
-  base64Png: string;          // normalized in normalizeShot()
+  base64Png: string;
   width: number;
   height: number;
   deviceScaleFactor: number;
@@ -24,59 +24,76 @@ type Coords = { x: number; y: number };
 type Viewport = { width: number; height: number; deviceScaleFactor: number };
 
 type Step =
-  | { type: "NAVIGATE"; url: string; waitUntil?: "networkidle" | "domcontentloaded"; viewport: Viewport; waitAfterMs?: number; timestamp: number }
-  | { type: "CLICK"; coords: Coords; viewport: Viewport; waitAfterMs?: number; timestamp: number }
+  | { type: "NAVIGATE"; url: string; waitUntil?: "networkidle" | "domcontentloaded" | "load"; viewport: Viewport; waitAfterMs?: number; timestamp: number; label?: string | null }
+  | { type: "CLICK"; coords: Coords; viewport: Viewport; waitAfterMs?: number; timestamp: number; label?: string | null }
   | { type: "TYPE"; coords: Coords; text: string; label?: string | null; pressEnter?: boolean; viewport: Viewport; waitAfterMs?: number; timestamp: number }
-  | { type: "SCROLL"; coords: Coords; deltaY?: number; viewport: Viewport; waitAfterMs?: number; timestamp: number }
-  | { type: "WAIT"; waitAfterMs: number; viewport: Viewport; timestamp: number }
-  | { type: "SELECT_TEXT"; coords: Coords; text?: string | null; viewport: Viewport; waitAfterMs?: number; timestamp: number };
-
-type ReplayStatus = { running: boolean; index: number; total: number; current?: string | null; error?: string | null };
-
-// UI helper for editor
-type EditableInput = { index: number; label: string; value: string };
+  | { type: "SCROLL"; coords: Coords; deltaY?: number; viewport: Viewport; waitAfterMs?: number; timestamp: number; label?: string | null }
+  | { type: "WAIT"; waitAfterMs: number; viewport: Viewport; timestamp: number; label?: string | null }
+  | { type: "SELECT_TEXT"; coords: Coords; text?: string | null; viewport: Viewport; waitAfterMs?: number; timestamp: number; label?: string | null };
 
 type RecordingMeta = {
   id?: string;
   title?: string | null;
   description?: string | null;
-  createdAt?: number | null;  // present only after first save
+  createdAt?: number | null; // appears when loaded/saved from file
   updatedAt?: number | null;
 };
 
 type StepsEnvelope = { version: "1.0"; meta?: RecordingMeta | null; steps: Step[] };
+type ReplayStatus = { running: boolean; index: number; total: number; current?: string | null; error?: string | null };
 
+// Review peek payload (mirror of backend suggestion)
+type ReviewPeekResponse = {
+  index: number;
+  total: number;
+  current: Step;
+  pageChunk: Step[];           // steps from index until next checkpoint; includes TYPEs to edit
+  screenshot: ScreenshotResponse;
+  url: string;
+};
+
+/** ---------- UI helper types ---------- */
+type EditableInput = { index: number; label: string; value: string }; // absolute step index + editable value
+
+/** ---------- Config ---------- */
 const API = "http://localhost:8080/api/remote"; // adjust if needed
 
 export default function RemoteRunner() {
+  /** Session + runtime */
   const [sessionId, setSessionId] = useState<string>();
   const [shot, setShot] = useState<ScreenshotResponse>();
   const [url, setUrl] = useState("https://example.com");
+
+  /** Steps & envelopes */
   const [steps, setSteps] = useState<Step[]>([]);
-  const [selections, setSelections] = useState<SelectionResult[]>([]);
-  const [mode, setMode] = useState<"click" | "select">("click");
-  const [loadedFileName, setLoadedFileName] = useState<string | null>(null);
-
-  // Live polling controls
-  const [intervalMs, setIntervalMs] = useState(1000);
-  const [live, setLive] = useState(false);
-  const [followReplay, setFollowReplay] = useState(false);
-
-  // Inputs editor
-  const [inputs, setInputs] = useState<EditableInput[]>([]);
-  const [showInputs, setShowInputs] = useState(false);
-
-  const viewport: Viewport = {
-    width: shot?.width ?? 1280,
-    height: shot?.height ?? 800,
-    deviceScaleFactor: shot?.deviceScaleFactor ?? 1
-  };
-
   const [meta, setMeta] = useState<RecordingMeta | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const [editingDesc, setEditingDesc] = useState("");
 
-  // ---------- helpers ----------
+  /** Selection storage */
+  const [selections, setSelections] = useState<SelectionResult[]>([]);
+  const [mode, setMode] = useState<"click" | "select">("click"); // click vs SELECT_TEXT when clicking screenshot
+
+  /** Review mode state */
+  const [review, setReview] = useState<ReviewPeekResponse | null>(null);
+  const [inputs, setInputs] = useState<EditableInput[]>([]); // TYPE inputs for current review page
+  const [recordingMode, setRecordingMode] = useState<"RECORD" | "REVIEW">("RECORD");
+
+  /** Toolbar + saving */
+  const [scriptName, setScriptName] = useState("script-1");
+
+  /** Live screenshot polling (optional for RECORD mode) */
+  const [live, setLive] = useState(false);
+  const [intervalMs, setIntervalMs] = useState(1000);
+
+  /** Viewport derived from last shot */
+  const viewport: Viewport = {
+    width: shot?.width ?? 1280,
+    height: shot?.height ?? 800,
+    deviceScaleFactor: shot?.deviceScaleFactor ?? 1,
+  };
+
+  /** ---------- Helpers ---------- */
   function normalizeShot(raw: any | undefined | null): ScreenshotResponse | undefined {
     if (!raw) return undefined;
     const base64 =
@@ -88,234 +105,130 @@ export default function RemoteRunner() {
     return { base64Png: base64, width, height, deviceScaleFactor: dpr };
   }
 
-  async function fetchScreenshot() {
-    if (!sessionId) return;
-    try {
-      const res = await fetch(`${API}/${sessionId}/screenshot`, { method: "GET" });
-      if (!res.ok) return;
-      const data = await res.json();
-      const snap = normalizeShot(data);
-      if (snap) setShot(snap);
-    } catch (err) {
-      console.error("fetchScreenshot error:", err);
-    }
+  function imageToPageCoords(
+    e: React.MouseEvent<HTMLImageElement, MouseEvent>,
+    targetShot: ScreenshotResponse | undefined = shot
+  ): Coords {
+    if (!targetShot) return { x: 0, y: 0 };
+    const img = e.currentTarget;
+    const rect = img.getBoundingClientRect();
+    const scaleX = targetShot.width / rect.width;
+    const scaleY = targetShot.height / rect.height;
+    const x = (e.clientX - rect.left) * scaleX;
+    const y = (e.clientY - rect.top) * scaleY;
+    return { x: Math.round(x), y: Math.round(y) };
   }
 
-  async function loadRecordingFromServer() {
-    const name = window.prompt("Recording name in 'recordings' (or filename.json):", "script-1") || "script-1";
-    const res = await fetch(`${API}/recordings/get?name=${encodeURIComponent(name)}`);
-    if (!res.ok) { alert("Failed to load recording"); return; }
-    const data: StepsEnvelope = await res.json();
-
-    const loadedSteps = data.steps || [];
-    setSteps(loadedSteps);
-    setInputs(buildInputsFrom(loadedSteps));
-    setShowInputs(true);
-
-    // populate meta form
-    const m = data.meta || null;
-    setMeta(m);
-    setEditingTitle(m?.title ?? "");
-    setEditingDesc(m?.description ?? "");
-    setLoadedFileName(name);         // <— remember the file we opened
+  function buildInputsFrom(chunk: Step[], baseIndex: number): EditableInput[] {
+    return chunk
+      .map((st, i) =>
+        st.type === "TYPE"
+          ? { index: baseIndex + i, label: st.label ?? `input-${baseIndex + i}`, value: st.text }
+          : null
+      )
+      .filter((x): x is EditableInput => !!x);
   }
 
-  async function saveAllSession() {
-    if (!sessionId) return;
-    const name = window.prompt("Save as (name or filename.json):", "script-1") || "script-1";
-    const body = {
-      title: editingTitle,
-      description: editingDesc,
-      steps, // use your in-memory edited steps (TYPE labels/values included)
-    };
-    const r = await fetch(`${API}/${sessionId}/save/all?name=${encodeURIComponent(name)}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+  function applyInputsTo(stepsArr: Step[], edits: EditableInput[]): Step[] {
+    const map = new Map(edits.map((e) => [e.index, e]));
+    return stepsArr.map((st, i) => {
+      const e = map.get(i);
+      if (!e || st.type !== "TYPE") return st;
+      return { ...st, label: e.label, text: e.value } as Step;
     });
-    if (!r.ok) { alert("Save All failed"); return; }
-    const data = await r.json();
-    alert(`Saved to: ${data.file}`);
   }
 
-  async function saveAllFile() {
-    const name = loadedFileName || window.prompt("Recording name (or filename.json):", "script-1") || "script-1";
-    // build a full envelope (server will stamp updatedAt and preserve createdAt if present)
-    const envelope: StepsEnvelope = {
-      version: "1.0",
-      meta: {
-        id: meta?.id, // optional
-        title: editingTitle,
-        description: editingDesc,
-        createdAt: meta?.createdAt ?? null, // keep if you have it; server will fill first time
-        updatedAt: meta?.updatedAt ?? null,
-      },
-      steps,
-    };
-    const r = await fetch(`${API}/recordings/save?name=${encodeURIComponent(name)}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(envelope),
-    });
-    if (!r.ok) { alert("Save All (File) failed"); return; }
-    const data = await r.json();
-    alert(`Saved to: ${data.file}`);
-    setLoadedFileName(name);
-  }
-
-
-
-  async function fetchMetaFor(id: string) {
-    const r = await fetch(`${API}/${id}/meta`);
-    if (!r.ok) return;
-    const m: RecordingMeta = await r.json();
-    setMeta(m);
-    setEditingTitle(m?.title ?? "");
-    setEditingDesc(m?.description ?? "");
-  }
-
-  // --- Session management
+  /** ---------- Session ---------- */
   async function createSession() {
-    try {
-      const res = await fetch(`${API}/session`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url, width: 1280, height: 800, deviceScaleFactor: 1 })
-      });
-      if (!res.ok) {
-        console.error("createSession failed", res.status, await res.text());
-        alert("Failed to create session");
-        return;
-      }
-      const data = await res.json();
-      console.log("createSession response:", data);
+    const res = await fetch(`${API}/session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, width: 1280, height: 800, deviceScaleFactor: 1 }),
+    });
+    if (!res.ok) {
+      alert("Failed to create session");
+      return;
+    }
+    const data = await res.json();
 
-      setSessionId(data.sessionId);
-      fetchMetaFor(data.sessionId); // ← pulls existing meta (title/description only during recording)
+    setSessionId(data.sessionId);
+    // meta for fresh session (no createdAt yet)
+    setMeta({ id: data.sessionId, title: "", description: "", createdAt: null, updatedAt: null });
+    setEditingTitle("");
+    setEditingDesc("");
 
-      // Try firstShot from server, else fallback to GET /screenshot
-      const snap = normalizeShot(data.firstShot);
-      if (snap) {
-        setShot(snap);
-      } else {
-        console.warn("firstShot missing or malformed; fetching fallback screenshot");
-        await fetchScreenshot();
-      }
+    const snap = normalizeShot(data.firstShot) ?? undefined;
+    if (snap) setShot(snap);
 
-      // seed steps so replay matches
-      setSteps([{
+    // seed first NAVIGATE so replay/record history aligns
+    setSteps([
+      {
         type: "NAVIGATE",
         url,
         waitUntil: "networkidle",
         viewport,
-        timestamp: Date.now()
-      } as Step]);
-    } catch (err) {
-      console.error("createSession error:", err);
-      alert("Error creating session; see console for details.");
-    }
+        timestamp: Date.now(),
+      } as Step,
+    ]);
+    setRecordingMode("RECORD");
+    setReview(null);
   }
 
-  // --- Live polling of replay status (stop live when finished)
-  useEffect(() => {
-    if (!sessionId || !live || !followReplay) return;
-    let cancelled = false;
-    const poll = async () => {
-      if (cancelled) return;
-      try {
-        const r = await fetch(`${API}/${sessionId}/replay/status`);
-        if (r.ok) {
-          const st: ReplayStatus = await r.json();
-          if (!st.running) { setLive(false); setFollowReplay(false); }
-        }
-      } catch { }
-      if (!cancelled && live && followReplay) setTimeout(poll, 500);
-    };
-    poll();
-    return () => { cancelled = true; };
-  }, [sessionId, live, followReplay]);
+  async function fetchScreenshot() {
+    if (!sessionId) return;
+    const res = await fetch(`${API}/${sessionId}/screenshot`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const snap = normalizeShot(data);
+    if (snap) setShot(snap);
+  }
 
-  // --- Live polling loop for screenshots (chain setTimeout to avoid overlap)
+  /** Live polling for RECORD mode only (optional). */
   useEffect(() => {
-    if (!sessionId || !live) return;
+    if (!sessionId || !live || recordingMode !== "RECORD") return;
     let cancelled = false;
     const tick = async () => {
       if (cancelled) return;
-      try { await fetchScreenshot(); }
-      finally {
+      try {
+        await fetchScreenshot();
+      } finally {
         if (!cancelled && live) setTimeout(tick, intervalMs);
       }
     };
     tick();
-    return () => { cancelled = true; };
-  }, [sessionId, live, intervalMs]);
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, live, intervalMs, recordingMode]);
 
-  // --- Send a step to the backend and advance to the returned screenshot
+  /** ---------- Recording actions (old flow) ---------- */
   async function sendStep(step: Step) {
     if (!sessionId) return;
-    try {
-      const res = await fetch(`${API}/${sessionId}/step`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ step })
-      });
-      if (!res.ok) {
-        console.error("step failed", res.status, await res.text());
-        alert("Step failed");
-        return;
-      }
-      const data = await res.json();
-      const snap = normalizeShot(data);
-      if (snap) setShot(snap);
-      setSteps(prev => [...prev, step]);
-    } catch (err) {
-      console.error("sendStep error:", err);
+    const res = await fetch(`${API}/${sessionId}/step`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ step }),
+    });
+    if (!res.ok) {
+      alert("Step failed");
+      return;
     }
+    const data = await res.json();
+    const snap = normalizeShot(data);
+    if (snap) setShot(snap);
+    setSteps((prev) => [...prev, step]);
   }
 
   async function waitAndShot() {
     if (!sessionId) return;
     const ms = Number(window.prompt("Wait how many ms?", "800")) || 800;
     const step: Step = { type: "WAIT", waitAfterMs: ms, viewport, timestamp: Date.now() };
-    await sendStep(step); // server will wait + return a fresh screenshot
+    await sendStep(step);
   }
 
-  // --- Start async replay + go live
-  async function startLiveReplay() {
-    if (!sessionId) return;
-    const envelope: StepsEnvelope = { version: "1.0", steps };
-    const r = await fetch(`${API}/${sessionId}/replay/async`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ steps: envelope })
-    });
-    if (!r.ok) { alert("Failed to start live replay"); return; }
-    setFollowReplay(true);
-    setLive(true);
-  }
-
-  function startJustPolling() {
-    setFollowReplay(false);
-    setLive(true);
-  }
-
-  // --- Map click on <img> to page CSS pixels using the clicked element
-  function imageToPageCoords(e: React.MouseEvent<HTMLImageElement>): Coords {
-    if (!shot) return { x: 0, y: 0 };
-    const img = e.currentTarget;
-    const rect = img.getBoundingClientRect();
-    const scaleX = shot.width / rect.width;
-    const scaleY = shot.height / rect.height;
-    const x = (e.clientX - rect.left) * scaleX;
-    const y = (e.clientY - rect.top) * scaleY;
-    return { x: Math.round(x), y: Math.round(y) };
-  }
-
-  // --- Handle click on the screenshot (mode-aware)
-  async function handleClick(e: React.MouseEvent<HTMLImageElement>) {
+  async function handleRecordClick(e: React.MouseEvent<HTMLImageElement>) {
     if (!shot) return;
     const coords = imageToPageCoords(e);
-
     const modifierSelecting = e.altKey || e.shiftKey;
     const isSelect = mode === "select" || modifierSelecting;
 
@@ -327,7 +240,7 @@ export default function RemoteRunner() {
         text: label,
         viewport,
         waitAfterMs: 0,
-        timestamp: Date.now()
+        timestamp: Date.now(),
       };
       await sendStep(step);
       await getSelections();
@@ -345,245 +258,453 @@ export default function RemoteRunner() {
       const pressEnter = window.confirm("Press Enter after typing?");
       await sendStep({
         type: "TYPE",
-        coords, text, label, pressEnter,
-        viewport, waitAfterMs: 300, timestamp: Date.now()
+        coords,
+        text,
+        label,
+        pressEnter,
+        viewport,
+        waitAfterMs: 300,
+        timestamp: Date.now(),
       } as Step);
     } else if (action === "scroll") {
-      await sendStep({ type: "SCROLL", coords, deltaY: 400, viewport, waitAfterMs: 300, timestamp: Date.now() });
+      await sendStep({
+        type: "SCROLL",
+        coords,
+        deltaY: 400,
+        viewport,
+        waitAfterMs: 300,
+        timestamp: Date.now(),
+      });
     }
   }
 
-  // --- Replay current in-memory steps (blocking)
-  async function replay() {
+  /** ---------- Save / Load (all-in-one) ---------- */
+  // Save: update session meta → save steps to file → patch file meta (so createdAt/updatedAt live in file)
+  async function saveAllToFile() {
     if (!sessionId) return;
-    const envelope: StepsEnvelope = { version: "1.0", steps };
-    const res = await fetch(`${API}/${sessionId}/replay`, {
-      method: "POST",
+    const name =
+      window.prompt("Save as (name or filename.json):", scriptName)?.trim() || scriptName;
+    setScriptName(name);
+
+    // 1) Update session meta
+    await fetch(`${API}/${sessionId}/meta`, {
+      method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ steps: envelope })
+      body: JSON.stringify({ title: editingTitle, description: editingDesc }),
+    });
+
+    // 2) Save current server-side history (env) to file
+    const res = await fetch(`${API}/${sessionId}/save?name=${encodeURIComponent(name)}`, {
+      method: "POST",
     });
     if (!res.ok) {
-      console.error("replay failed", res.status, await res.text());
-      alert("Replay failed");
-      return;
-    }
-    const data = await res.json();
-    const snap = normalizeShot(data);
-    if (snap) setShot(snap);
-  }
-
-  // --- Save current history to a file on the server
-  const [scriptName, setScriptName] = useState("script-1");
-  async function save() {
-    if (!sessionId) return;
-    const name = window.prompt("Save as (name or filename.json):", scriptName) || scriptName;
-    const res = await fetch(`${API}/${sessionId}/save?name=${encodeURIComponent(name)}`, { method: "POST" });
-    if (!res.ok) {
-      console.error("save failed", res.status, await res.text());
       alert("Save failed");
       return;
     }
-    const data = await res.json();
-    setScriptName(name);
-    alert(`Saved to: ${data.file}`);
+
+    // 3) Stamp title/desc into the saved file and let server set createdAt/updatedAt
+    const r2 = await fetch(`${API}/recordings/meta?name=${encodeURIComponent(name)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: editingTitle, description: editingDesc }),
+    });
+    if (!r2.ok) {
+      alert("Saved steps, but failed to update file meta");
+      return;
+    }
+    const m = await r2.json();
+    setMeta(m);
+    alert("Saved all (steps + meta).");
   }
 
-  // --- Replay directly from a saved file (server-side)
-  async function replayFromFile() {
-    if (!sessionId) return;
-    const name = window.prompt("Replay file (name in 'recordings' or absolute path):", scriptName) || scriptName;
-    const res = await fetch(`${API}/${sessionId}/replay/file?name=${encodeURIComponent(name)}`, { method: "POST" });
+  async function openSessionAt(urlToOpen: string) {
+    const res = await fetch(`${API}/session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: urlToOpen || "about:blank", width: 1280, height: 800, deviceScaleFactor: 1 }),
+    });
     if (!res.ok) {
-      console.error("replayFromFile failed", res.status, await res.text());
-      alert("Replay from file failed");
+      alert("Failed to open session for loaded file");
       return;
     }
     const data = await res.json();
-    const snap = normalizeShot(data);
+    setSessionId(data.sessionId);
+
+    // normalize and show first screenshot right away
+    const snap = normalizeShot(data.firstShot);
     if (snap) setShot(snap);
   }
 
-  // --- Selection APIs
+  // Load: read file → populate steps + meta → show meta box (createdAt appears)
+  async function loadRecordingFromFile() {
+    const name = window.prompt("Recording name (or filename.json) in 'recordings':", scriptName)?.trim() || scriptName;
+    const res = await fetch(`${API}/recordings/get?name=${encodeURIComponent(name)}`);
+    if (!res.ok) { alert("Failed to load recording"); return; }
+
+    const env: StepsEnvelope = await res.json();
+
+    // 2.1 Put steps + meta into state
+    const loadedSteps = env.steps || [];
+    setSteps(loadedSteps);
+
+    const m = env.meta ?? ({ title: "", description: "", createdAt: null, updatedAt: null } as RecordingMeta);
+    setMeta(m);
+    setEditingTitle(m.title ?? "");
+    setEditingDesc(m.description ?? "");
+    setScriptName(name);
+
+    // 2.2 Figure out which URL to open
+    const firstNav = loadedSteps.find(s => s.type === "NAVIGATE") as Extract<Step, { type: "NAVIGATE" }> | undefined;
+    const urlToOpen = firstNav?.url || url;      // fall back to current url box if no NAVIGATE
+    setUrl(urlToOpen || "about:blank");
+
+    // 2.3 Ensure a session exists and is showing something
+    if (!sessionId) {
+      await openSessionAt(urlToOpen || "about:blank");
+    } else {
+      // If a session exists already, you can optionally navigate it to the file URL:
+      // (doing it via review init/reset is enough—so this is optional)
+      // await sendStep({ type: "NAVIGATE", url: urlToOpen || "about:blank", waitUntil: "networkidle", viewport, timestamp: Date.now() } as Step);
+    }
+
+    // 2.4 Switch to REVIEW and initialize the wizard with these steps
+    setRecordingMode("REVIEW");
+    // Use the exact steps you just loaded; send them to backend review plan
+    const payload: StepsEnvelope = { version: "1.0", meta: m, steps: loadedSteps };
+    const init = await fetch(`${API}/${sessionId ?? ""}/review/init?resetContext=true`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ steps: payload }),
+    });
+
+    // If sessionId was just created in openSessionAt(), ensure it's available before calling review APIs
+    if (!init.ok) {
+      // If sessionId wasn’t set in time due to React state batching, wait a tick and retry
+      await new Promise(r => setTimeout(r, 50));
+      await fetch(`${API}/${sessionId!}/review/init?resetContext=true`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ steps: payload }),
+      });
+    }
+
+    // 2.5 Get the first peek (this returns a screenshot)
+    await reviewPeek(); // sets `review`, `shot`, and page inputs
+  }
+
+
+  /** ---------- Selections ---------- */
   async function getSelections() {
     if (!sessionId) return;
-    const res = await fetch(`${API}/${sessionId}/selections`, { method: "GET" });
-    if (!res.ok) { alert("Failed to fetch selections"); return; }
+    const res = await fetch(`${API}/${sessionId}/selections`);
+    if (!res.ok) return;
     const data: SelectionsResponse = await res.json();
     setSelections(data.items || []);
   }
-
   async function clearSelections() {
     if (!sessionId) return;
     const ok = confirm("Clear all selections for this session?");
     if (!ok) return;
-    const res = await fetch(`${API}/${sessionId}/selections`, { method: "DELETE" });
-    if (!res.ok) { alert("Failed to clear selections"); return; }
+    await fetch(`${API}/${sessionId}/selections`, { method: "DELETE" });
     setSelections([]);
   }
 
-  // ---- Inputs editor helpers
-  function buildInputsFrom(arr: Step[]): EditableInput[] {
-    return (arr ?? [])
-      .map((st, i) =>
-        st.type === "TYPE" ? { index: i, label: st.label ?? `input-${i}`, value: st.text } : null
-      )
-      .filter((x): x is EditableInput => !!x);
-  }
-
-  function applyInputsTo(stepsArr: Step[], edits: EditableInput[]): Step[] {
-    const map = new Map(edits.map(e => [e.index, e]));
-    return stepsArr.map((st, i) => {
-      const e = map.get(i);
-      if (!e || st.type !== "TYPE") return st;
-      return { ...st, label: e.label, text: e.value } as Step;
-    });
-  }
-
-  async function replayWith(stepsToRun: Step[]) {
+  /** ---------- Review mode (wizard) ---------- */
+  async function startReview(resetContext = true) {
     if (!sessionId) return;
-    const envelope: StepsEnvelope = { version: "1.0", steps: stepsToRun };
-    const res = await fetch(`${API}/${sessionId}/replay`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ steps: envelope })
-    });
-    if (!res.ok) {
-      console.error("replayWith failed", res.status, await res.text());
-      alert("Replay failed");
+    // Make sure the plan = current steps
+    const envelope: StepsEnvelope = { version: "1.0", meta, steps };
+    const r = await fetch(
+      `${API}/${sessionId}/review/init?resetContext=${resetContext ? "true" : "false"}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ steps: envelope }),
+      }
+    );
+    if (!r.ok) {
+      alert("Failed to start review");
       return;
     }
-    const data = await res.json();
-    const snap = normalizeShot(data);
-    if (snap) setShot(snap);
+    await reviewPeek();
+    setRecordingMode("REVIEW");
   }
 
-  // --- Meta save endpoints (title + description)
-  async function saveSessionMeta() {
+  async function reviewPeek() {
     if (!sessionId) return;
-    const r = await fetch(`${API}/${sessionId}/meta`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: editingTitle, description: editingDesc })
-    });
-    if (r.ok) setMeta(await r.json());
-    else alert("Failed to update session meta");
+    const r = await fetch(`${API}/${sessionId}/review/peek`);
+    if (!r.ok) return;
+    const data: ReviewPeekResponse = await r.json();
+    setReview(data);
+    setShot(data.screenshot);
+    setInputs(buildInputsFrom(data.pageChunk, data.index));
   }
 
-  async function saveFileMeta() {
-    const name = window.prompt("Recording name (or filename.json):", "script-1") || "script-1";
-    const r = await fetch(`${API}/recordings/meta?name=${encodeURIComponent(name)}`, {
-      method: "PATCH",
+  async function reviewApply(mode: "SINGLE" | "UNTIL_NAV") {
+    if (!sessionId || !review) return;
+
+    // Build edits map: absoluteIndex -> new value
+    const edits: Record<number, string> = {};
+    for (const e of inputs) edits[e.index] = e.value;
+
+    const r = await fetch(`${API}/${sessionId}/review/apply?mode=${mode}`, {
+      method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: editingTitle, description: editingDesc })
+      body: JSON.stringify(edits),
     });
-    if (r.ok) {
-      const m = await r.json();
-      setMeta(m);
-      alert("Saved title/description to file.");
-    } else {
-      alert("Failed to update file meta");
+    if (!r.ok) {
+      alert("Apply failed");
+      return;
+    }
+    const next: ReviewPeekResponse = await r.json();
+    setReview(next);
+    setShot(next.screenshot);
+    setInputs(buildInputsFrom(next.pageChunk, next.index));
+  }
+
+  async function reviewSkip() {
+    if (!sessionId) return;
+    const r = await fetch(`${API}/${sessionId}/review/skip`, { method: "POST" });
+    if (!r.ok) return;
+    await reviewPeek();
+  }
+
+  // Insert a fresh step at the current index (e.g., user clicked new place)
+  async function reviewInsertStep(st: Step, atOffset = 0) {
+    if (!sessionId || review == null) return;
+    const at = review.index + atOffset; // insert at current or after current
+    const r = await fetch(`${API}/${sessionId}/review/insert?at=${at}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(st),
+    });
+    if (!r.ok) {
+      alert("Insert failed");
+      return;
+    }
+    await reviewPeek();
+  }
+
+  // Clicking the screenshot in REVIEW mode → offer INSERT
+  async function handleReviewClick(e: React.MouseEvent<HTMLImageElement>) {
+    if (!shot) return;
+    const coords = imageToPageCoords(e);
+    const action = window.prompt("Insert step? (click/type/scroll/select)", "click");
+    if (!action) return;
+
+    if (action === "click") {
+      await reviewInsertStep({
+        type: "CLICK",
+        coords,
+        viewport,
+        waitAfterMs: 300,
+        timestamp: Date.now(),
+      });
+    } else if (action === "type") {
+      const text = window.prompt("Text to type:", "") ?? "";
+      const label = window.prompt("Optional label:", "") || null;
+      const pressEnter = window.confirm("Press Enter after typing?");
+      await reviewInsertStep({
+        type: "TYPE",
+        coords,
+        text,
+        label,
+        pressEnter,
+        viewport,
+        waitAfterMs: 300,
+        timestamp: Date.now(),
+      } as Step);
+    } else if (action === "scroll") {
+      await reviewInsertStep({
+        type: "SCROLL",
+        coords,
+        deltaY: 400,
+        viewport,
+        waitAfterMs: 300,
+        timestamp: Date.now(),
+      });
+    } else if (action === "select") {
+      const label = window.prompt("Label for selection (optional):", "") || null;
+      await reviewInsertStep({
+        type: "SELECT_TEXT",
+        coords,
+        text: label,
+        viewport,
+        waitAfterMs: 0,
+        timestamp: Date.now(),
+      });
     }
   }
+
+  /** ---------- UI ---------- */
+  const shotSrc = shot?.base64Png ? `data:image/png;base64,${shot.base64Png}` : undefined;
 
   return (
     <div style={{ padding: 16 }}>
       <h2>Remote Playwright Runner</h2>
 
-      {meta && (
+      {/* Meta box (hidden until session exists or a file is loaded) */}
+      {(sessionId || meta) && (
         <div style={{ margin: "12px 0", padding: 12, border: "1px solid #ddd", borderRadius: 8 }}>
           <h4>Recording Details</h4>
           <div style={{ display: "grid", gridTemplateColumns: "120px 1fr", gap: 8, alignItems: "center" }}>
             <div>Title</div>
             <input
               value={editingTitle}
-              onChange={e => setEditingTitle(e.target.value)}
+              onChange={(e) => setEditingTitle(e.target.value)}
               placeholder="Short title (optional)"
             />
 
             <div>Description</div>
             <textarea
               value={editingDesc}
-              onChange={e => setEditingDesc(e.target.value)}
+              onChange={(e) => setEditingDesc(e.target.value)}
               rows={3}
               style={{ width: "100%" }}
               placeholder="What is this recording about?"
             />
 
-            {/* Show these ONLY when present (i.e., after first save or when loaded from file) */}
-            {meta.createdAt ? <>
-              <div>Created</div><div>{new Date(meta.createdAt).toLocaleString()}</div>
-              <div>Updated</div><div>{meta.updatedAt ? new Date(meta.updatedAt).toLocaleString() : "-"}</div>
-            </> : null}
+            {/* Show created/updated only if present (i.e., from file) */}
+            {meta?.createdAt ? (
+              <>
+                <div>Created</div>
+                <div>{meta.createdAt ? new Date(meta.createdAt).toLocaleString() : "-"}</div>
+                <div>Updated</div>
+                <div>{meta.updatedAt ? new Date(meta.updatedAt).toLocaleString() : "-"}</div>
+              </>
+            ) : null}
           </div>
         </div>
       )}
 
-      {/* toolbar */}
-      <div style={{ display: "flex", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>
-        <input value={url} onChange={e => setUrl(e.target.value)} style={{ width: 420 }} />
+      {/* Toolbar */}
+      <div style={{ display: "flex", gap: 8, marginBottom: 8, flexWrap: "wrap", alignItems: "center" }}>
+        <input value={url} onChange={(e) => setUrl(e.target.value)} style={{ width: 420 }} placeholder="https://..." />
         <button onClick={createSession}>Open</button>
 
-        {/* Recording controls */}
-        <button onClick={waitAndShot} disabled={!sessionId}>Wait (ms) + Shot</button>
-        <button onClick={replay} disabled={!sessionId}>Replay (blocking)</button>
-        <div style={{ display: "flex", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>
-          {/* ...Open, Replay, etc... */}
-          <button onClick={saveAllSession} disabled={!sessionId}>Save All (Session)</button>
-          <button onClick={saveAllFile} disabled={steps.length === 0}>Save All (File)</button>
-          <button onClick={loadRecordingFromServer}>Load Recording (Edit)</button>
-          {/* ...other buttons... */}
-        </div>        <button onClick={replayFromFile} disabled={!sessionId}>Replay From File</button>
+        {/* Save / Load all-in-one */}
+        <button onClick={saveAllToFile} disabled={!sessionId}>Save All (steps + meta)</button>
+        <button onClick={loadRecordingFromFile}>Load From File</button>
 
-        {/* Selections + select mode */}
-        <button onClick={() => setMode(m => (m === "click" ? "select" : "click"))} disabled={!sessionId}>
-          {mode === "select" ? "Selecting… (click image)" : "Select Text Mode"}
-        </button>
-        <button onClick={getSelections} disabled={!sessionId}>Get Selections</button>
-        <button onClick={clearSelections} disabled={!sessionId || selections.length === 0}>Clear Selections</button>
+        {/* Mode switch */}
+        <span style={{ marginLeft: 12 }}>Mode:</span>
+        <select
+          value={recordingMode}
+          onChange={(e) => setRecordingMode(e.target.value as any)}
+          disabled={!sessionId && !shot}
+        >
+          <option value="RECORD">Record</option>
+          <option value="REVIEW">Review</option>
+        </select>
 
-        {/* Editing inputs & loading recordings */}
-        <button onClick={loadRecordingFromServer}>Load Recording (Edit)</button>
-        <button onClick={() => { setInputs(buildInputsFrom(steps)); setShowInputs(true); }} disabled={steps.length === 0}>
-          Edit Inputs
-        </button>
+        {/* Record actions */}
+        {recordingMode === "RECORD" && (
+          <>
+            <button onClick={waitAndShot} disabled={!sessionId}>Wait (ms) + Shot</button>
+            <button onClick={() => setMode((m) => (m === "click" ? "select" : "click"))} disabled={!sessionId}>
+              {mode === "select" ? "Selecting… (click image)" : "Select Text Mode"}
+            </button>
+            <button onClick={getSelections} disabled={!sessionId}>Get Selections</button>
+            <button onClick={clearSelections} disabled={!sessionId || selections.length === 0}>
+              Clear Selections
+            </button>
+            <label style={{ marginLeft: 8 }}>
+              Live:&nbsp;
+              <input
+                type="checkbox"
+                checked={live}
+                onChange={(e) => setLive(e.target.checked)}
+                disabled={!sessionId}
+              />
+            </label>
+            <input
+              type="number"
+              min={250}
+              step={250}
+              value={intervalMs}
+              onChange={(e) => setIntervalMs(Math.max(250, Number(e.target.value) || 1000))}
+              style={{ width: 90 }}
+            />
+            <span>ms</span>
+          </>
+        )}
 
-        {/* Live replay controls */}
-        <button onClick={startLiveReplay} disabled={!sessionId || steps.length === 0}>
-          Start Live Replay
-        </button>
-        <button onClick={() => { setFollowReplay(false); setLive(true); }} disabled={!sessionId}>
-          Start Live (just poll)
-        </button>
-        <button onClick={() => setLive(false)} disabled={!live}>Stop Live</button>
-        <label>
-          Interval:&nbsp;
-          <input
-            type="number"
-            min={250}
-            step={250}
-            value={intervalMs}
-            onChange={e => setIntervalMs(Math.max(250, Number(e.target.value) || 1000))}
-            style={{ width: 90 }}
-          /> ms
-        </label>
+        {/* Review actions */}
+        {recordingMode === "REVIEW" && (
+          <>
+            <button onClick={() => startReview(true)} disabled={!sessionId}>Start Review (reset)</button>
+            <button onClick={() => startReview(false)} disabled={!sessionId}>Start Review (keep page)</button>
+            <button onClick={() => reviewApply("SINGLE")} disabled={!review}>Run This Step</button>
+            <button onClick={() => reviewApply("UNTIL_NAV")} disabled={!review}>Run Until Next Page</button>
+            <button onClick={reviewSkip} disabled={!review}>Skip</button>
+          </>
+        )}
 
-        <span>Steps: {steps.length}</span>
+        <span style={{ marginLeft: "auto" }}>Steps: {steps.length}</span>
       </div>
 
+      {/* Screenshot & click handler changes with mode */}
       {shot && (
         <>
           <img
-            onClick={handleClick}
-            src={shot?.base64Png ? `data:image/png;base64,${shot.base64Png}` : undefined}
+            onClick={recordingMode === "RECORD" ? handleRecordClick : handleReviewClick}
+            src={shotSrc}
             alt="remote"
             style={{
               border: "1px solid #ccc",
               maxWidth: "100%",
-              cursor: mode === "select" ? "text" : "crosshair"
+              cursor: recordingMode === "RECORD" ? (mode === "select" ? "text" : "crosshair") : "copy",
             }}
           />
 
-          {selections.length > 0 && (
+          {/* In REVIEW, show the form for inputs of the current pageChunk */}
+          {recordingMode === "REVIEW" && review && (
+            <div style={{ marginTop: 12, padding: 12, border: "1px solid #ddd", borderRadius: 8 }}>
+              <div style={{ marginBottom: 8 }}>
+                <strong>Step {review.index + 1} / {review.total}</strong> &nbsp;
+                <span style={{ opacity: 0.7 }}>{review.url}</span>
+              </div>
+              <h4>Upcoming Inputs on this page</h4>
+              {inputs.length === 0 ? (
+                <div style={{ opacity: 0.7 }}>No TYPE steps in this chunk.</div>
+              ) : (
+                <div style={{ display: "grid", gridTemplateColumns: "120px 1fr 1fr", gap: 8, alignItems: "center" }}>
+                  <div style={{ fontWeight: 600 }}>Idx</div>
+                  <div style={{ fontWeight: 600 }}>Label</div>
+                  <div style={{ fontWeight: 600 }}>Value</div>
+                  {inputs.map((it) => (
+                    <React.Fragment key={it.index}>
+                      <div>#{it.index}</div>
+                      <input
+                        value={it.label}
+                        onChange={(e) =>
+                          setInputs((cur) =>
+                            cur.map((c) => (c.index === it.index ? { ...c, label: e.target.value } : c))
+                          )
+                        }
+                      />
+                      <input
+                        value={it.value}
+                        onChange={(e) =>
+                          setInputs((cur) =>
+                            cur.map((c) => (c.index === it.index ? { ...c, value: e.target.value } : c))
+                          )
+                        }
+                      />
+                    </React.Fragment>
+                  ))}
+                </div>
+              )}
+              <div style={{ marginTop: 10, display: "flex", gap: 8 }}>
+                <button onClick={() => reviewApply("SINGLE")}>Run This Step</button>
+                <button onClick={() => reviewApply("UNTIL_NAV")}>Run Until Next Page</button>
+                <button onClick={reviewSkip}>Skip</button>
+              </div>
+            </div>
+          )}
+
+          {/* Selections view (RECORD mode) */}
+          {recordingMode === "RECORD" && selections.length > 0 && (
             <div style={{ marginTop: 12 }}>
               <h4>Selections ({selections.length})</h4>
               <div style={{ maxHeight: 220, overflow: "auto", border: "1px solid #ddd", padding: 8 }}>
@@ -592,8 +713,17 @@ export default function RemoteRunner() {
                     <div><strong>Label:</strong> {s.label ?? "-"}</div>
                     <div><strong>Word:</strong> {s.word || "-"}</div>
                     <div><strong>Text:</strong> {s.text || "-"}</div>
-                    <div><strong>Tag:</strong> {s.tag} {s.href ? (<a href={s.href} target="_blank" rel="noreferrer">({s.href})</a>) : null}</div>
-                    <div><strong>Selector:</strong> <code>{s.selector}</code></div>
+                    <div>
+                      <strong>Tag:</strong> {s.tag}{" "}
+                      {s.href ? (
+                        <a href={s.href} target="_blank" rel="noreferrer">
+                          ({s.href})
+                        </a>
+                      ) : null}
+                    </div>
+                    <div>
+                      <strong>Selector:</strong> <code>{s.selector}</code>
+                    </div>
                     <div style={{ opacity: 0.7, fontSize: 12 }}>
                       {new Date(s.timestamp).toLocaleString()}
                     </div>
@@ -603,49 +733,6 @@ export default function RemoteRunner() {
             </div>
           )}
         </>
-      )}
-
-      {showInputs && (
-        <div style={{ marginTop: 12, padding: 12, border: "1px solid #ddd", borderRadius: 8 }}>
-          <h4>Edit Inputs ({inputs.length})</h4>
-          {inputs.length === 0 ? <div>No TYPE steps found.</div> : (
-            <div style={{ display: "grid", gridTemplateColumns: "120px 1fr 1fr auto", gap: 8, alignItems: "center" }}>
-              <div style={{ fontWeight: 600 }}>Idx</div>
-              <div style={{ fontWeight: 600 }}>Label</div>
-              <div style={{ fontWeight: 600 }}>Value</div>
-              <div />
-              {inputs.map((it) => (
-                <React.Fragment key={it.index}>
-                  <div>#{it.index}</div>
-                  <input
-                    value={it.label}
-                    onChange={e => setInputs(cur => cur.map(c => c.index === it.index ? { ...c, label: e.target.value } : c))}
-                  />
-                  <input
-                    value={it.value}
-                    onChange={e => setInputs(cur => cur.map(c => c.index === it.index ? { ...c, value: e.target.value } : c))}
-                  />
-                  <button onClick={() => setInputs(cur => cur.filter(c => c.index !== it.index))}>Remove</button>
-                </React.Fragment>
-              ))}
-            </div>
-          )}
-
-          <div style={{ marginTop: 10, display: "flex", gap: 8 }}>
-            {/* Run With These */}
-            <button
-              onClick={async () => {
-                const next = applyInputsTo(steps, inputs);
-                setSteps(next);
-                await replayWith(next);
-                setShowInputs(false);
-              }}
-            >
-              Run With These
-            </button>
-            <button onClick={() => setShowInputs(false)}>Cancel</button>
-          </div>
-        </div>
       )}
     </div>
   );
