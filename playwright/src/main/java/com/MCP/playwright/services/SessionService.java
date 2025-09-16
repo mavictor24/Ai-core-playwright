@@ -733,4 +733,175 @@ public class SessionService {
         return rs;
     }
 
+    @SuppressWarnings("unchecked")
+    public ElementProbeResponse probeElementAt(String sessionId, int x, int y) {
+        Session s = get(sessionId);
+        Page page = s.page;
+
+        Map<String, Object> data = (Map<String, Object>) page.evaluate("""
+        ([x,y]) => {
+          const el = document.elementFromPoint(x,y);
+          if (!el) return null;
+
+          const r  = el.getBoundingClientRect();          // rendered box (transforms applied)
+          const cs = getComputedStyle(el);                // resolved CSS
+
+          const pick = (src, names) => {
+            const out = {};
+            for (const n of names) out[n] = src[n];
+            return out;
+          };
+
+          // Resolved CSS useful for cloning text inputs/areas
+          const styleProps = [
+            // box model
+            "boxSizing","display","visibility","opacity",
+            "width","height","minWidth","minHeight","maxWidth","maxHeight",
+            "marginTop","marginRight","marginBottom","marginLeft",
+            "paddingTop","paddingRight","paddingBottom","paddingLeft",
+            "borderTopWidth","borderRightWidth","borderBottomWidth","borderLeftWidth",
+            "borderTopStyle","borderRightStyle","borderBottomStyle","borderLeftStyle",
+            "borderTopColor","borderRightColor","borderBottomColor","borderLeftColor",
+            "borderTopLeftRadius","borderTopRightRadius","borderBottomRightRadius","borderBottomLeftRadius",
+            // outlines/effects
+            "outlineWidth","outlineStyle","outlineColor","outlineOffset","boxShadow","textShadow",
+            // colors/background
+            "color","backgroundColor","backgroundImage","backgroundClip",
+            // typography
+            "fontFamily","fontSize","fontWeight","fontStyle","fontStretch","fontVariant",
+            "lineHeight","letterSpacing","textAlign","textTransform",
+            "textDecorationLine","textDecorationStyle","textDecorationColor",
+            "whiteSpace","wordBreak","direction","writingMode",
+            // caret & overflow
+            "caretColor","overflow","overflowX","overflowY"
+          ];
+          const styles = pick(cs, styleProps);
+
+          // Placeholder style (if browser exposes ::placeholder)
+          let placeholderStyle = null;
+          try {
+            const ph = getComputedStyle(el, "::placeholder");
+            if (ph) {
+              placeholderStyle = pick(ph, [
+                "color","opacity","fontStyle","fontWeight","fontSize","fontFamily","letterSpacing"
+              ]);
+            }
+          } catch (e) { /* not supported in some engines */ }
+
+          // Metrics that ignore transforms (integers)
+          const metrics = {
+            offsetWidth:  el.offsetWidth,
+            offsetHeight: el.offsetHeight,
+            clientWidth:  el.clientWidth,
+            clientHeight: el.clientHeight,
+            scrollWidth:  el.scrollWidth,
+            scrollHeight: el.scrollHeight
+          };
+
+          // Simple CSS path
+          function cssPath(e){
+            if (!e) return "";
+            if (e.id) return e.tagName.toLowerCase() + "#" + e.id;
+            let sel = e.tagName.toLowerCase();
+            const p = e.parentElement;
+            if (!p) return sel;
+            const idx = Array.from(p.children).indexOf(e) + 1;
+            sel += ":nth-of-type(" + idx + ")";
+            return cssPath(p) + ">" + sel;
+          }
+
+          // Best-effort label
+          let labelText = "";
+          if (el.labels && el.labels.length) labelText = el.labels[0].innerText.trim();
+          if (!labelText) labelText = el.getAttribute("aria-label") || "";
+          if (!labelText) {
+            const lab = el.closest("label");
+            if (lab) labelText = lab.innerText.trim();
+          }
+
+          // Attributes relevant to behavior and a11y
+          const attrNames = [
+            "id","name","class","placeholder",
+            "autocomplete","inputmode","pattern","maxlength","minlength","size",
+            "dir","lang","list","step","min","max","form","wrap","cols","rows",
+            "aria-label","aria-labelledby","aria-describedby"
+          ];
+          const attrs = {};
+          for (const n of attrNames) {
+            const v = el.getAttribute(n);
+            if (v !== null) attrs[n] = v;
+          }
+
+          const tag = el.tagName.toLowerCase();
+          const isTextControl = tag === "input" || tag === "textarea";
+
+          return {
+            tag,
+            type: (el.type || "") + "",
+            role: el.getAttribute("role") || "",
+            selector: cssPath(el),
+            placeholder: el.getAttribute("placeholder") || "",
+            labelText,
+            value: (("value" in el) ? (el.value || "") : ""),
+            href: el.getAttribute("href") || "",
+            contentEditable: el.isContentEditable === true,
+            rect: { x: r.x, y: r.y, width: r.width, height: r.height },
+            metrics, styles, placeholderStyle, attrs, isTextControl
+          };
+        }
+        """, new Object[]{x, y});
+
+        if (data == null) {
+            return new ElementProbeResponse(
+                    null,null,null,null,null,null,null,null,false,
+                    new ElementRect(0,0,0,0),
+                    new ElementMetrics(0,0,0,0,0,0),
+                    null,null,null,false
+            );
+        }
+
+        Map<String, Object> rect = (Map<String, Object>) data.get("rect");
+        ElementRect er = new ElementRect(
+                ((Number) rect.get("x")).doubleValue(),
+                ((Number) rect.get("y")).doubleValue(),
+                ((Number) rect.get("width")).doubleValue(),
+                ((Number) rect.get("height")).doubleValue()
+        );
+
+        Map<String, Object> m = (Map<String, Object>) data.get("metrics");
+        ElementMetrics metrics = new ElementMetrics(
+                ((Number) m.getOrDefault("offsetWidth", 0)).intValue(),
+                ((Number) m.getOrDefault("offsetHeight", 0)).intValue(),
+                ((Number) m.getOrDefault("clientWidth", 0)).intValue(),
+                ((Number) m.getOrDefault("clientHeight", 0)).intValue(),
+                ((Number) m.getOrDefault("scrollWidth", 0)).intValue(),
+                ((Number) m.getOrDefault("scrollHeight", 0)).intValue()
+        );
+
+        Map<String, String> styles = (Map<String, String>) data.get("styles");
+        Map<String, String> placeholderStyle = (Map<String, String>) data.get("placeholderStyle");
+        Map<String, String> attrs = (Map<String, String>) data.get("attrs");
+        boolean isTextControl = (Boolean) data.getOrDefault("isTextControl", false);
+
+        return new ElementProbeResponse(
+                (String) data.get("tag"),
+                (String) data.get("type"),
+                (String) data.get("role"),
+                (String) data.get("selector"),
+                (String) data.get("placeholder"),
+                (String) data.get("labelText"),
+                (String) data.get("value"),
+                (String) data.get("href"),
+                (Boolean) data.get("contentEditable"),
+                er,
+                metrics,
+                styles,
+                placeholderStyle,
+                attrs,
+                isTextControl
+        );
+    }
+
+
+
 }

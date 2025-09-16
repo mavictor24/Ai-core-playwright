@@ -172,5 +172,14 @@ public class RemoteController {
     ) { return svc.reviewPatchStep(sessionId, index, patched); }
 
 
+    // in RemoteController
+    @PostMapping("/{sessionId}/probe")
+    public ElementProbeResponse probe(@PathVariable String sessionId, @RequestBody Map<String, Integer> body) {
+        int x = body.getOrDefault("x", 0);
+        int y = body.getOrDefault("y", 0);
+        return svc.probeElementAt(sessionId, x, y);
+    }
+
+
 }
 

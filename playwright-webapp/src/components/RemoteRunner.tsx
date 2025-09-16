@@ -20,6 +20,42 @@ type ScreenshotResponse = {
   deviceScaleFactor: number;
 };
 
+// NEW helper types for the richer probe
+type ElementMetrics = {
+  offsetWidth: number;
+  offsetHeight: number;
+  clientWidth: number;
+  clientHeight: number;
+  scrollWidth: number;
+  scrollHeight: number;
+};
+
+type CSSMap = Record<string, string>;
+
+// ProbeRect unchanged
+type ProbeRect = { x: number; y: number; width: number; height: number };
+
+// UPDATED Probe with new fields from backend
+type Probe = {
+  tag: string | null;
+  type: string | null;
+  role: string | null;
+  selector: string | null;
+  placeholder: string | null;
+  labelText: string | null;
+  value: string | null;
+  href: string | null;
+  contentEditable: boolean;
+  rect: ProbeRect;
+
+  // NEW:
+  metrics?: ElementMetrics | null;
+  styles?: CSSMap | null;             // resolved computed styles
+  placeholderStyle?: CSSMap | null;   // computed ::placeholder style if available
+  attrs?: Record<string, string> | null;
+  isTextControl?: boolean;
+};
+
 type Coords = { x: number; y: number };
 type Viewport = { width: number; height: number; deviceScaleFactor: number };
 
@@ -69,6 +105,18 @@ export default function RemoteRunner() {
   const [meta, setMeta] = useState<RecordingMeta | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const [editingDesc, setEditingDesc] = useState("");
+
+  const [recordMode, setRecordMode] = useState<"click" | "type" | "confirm">("click");
+
+  // overlay state
+  const [overlay, setOverlay] = useState<{
+    kind: "input" | "confirm";
+    probe: Probe;
+    // fields for the inline editor
+    draftValue?: string;
+    draftLabel?: string | null;
+  } | null>(null);
+
 
   /** Selection storage */
   const [selections, setSelections] = useState<SelectionResult[]>([]);
@@ -218,6 +266,158 @@ export default function RemoteRunner() {
     if (snap) setShot(snap);
     setSteps((prev) => [...prev, step]);
   }
+
+  async function probeAt(coords: Coords): Promise<Probe | null> {
+    if (!sessionId) return null;
+    const r = await fetch(`${API}/${sessionId}/probe`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(coords)
+    });
+    if (!r.ok) return null;
+    return await r.json();
+  }
+
+  function pageRectToImageCss(rect: ProbeRect, imgEl: HTMLImageElement, shot: ScreenshotResponse) {
+    const ib = imgEl.getBoundingClientRect();
+    const sx = ib.width / shot.width;
+    const sy = ib.height / shot.height;
+    return {
+      left: rect.x * sx,
+      top: rect.y * sy,
+      width: rect.width * sx,
+      height: rect.height * sy
+    };
+  }
+
+  function Overlay({
+  ol, shot, onCancel, onSubmit
+}: {
+  ol: NonNullable<typeof overlay>,
+  shot: ScreenshotResponse,
+  onCancel: () => void,
+  onSubmit: (value?: string, label?: string | null) => void,
+}) {
+  const imgEl = document.getElementById("shot-img") as HTMLImageElement | null;
+  if (!imgEl) return null;
+
+  const { probe } = ol;
+  const box = pageRectToImageCss(probe.rect, imgEl, shot);
+
+  // Wrapper strictly matches the element’s (scaled) rect
+  const wrapperStyle: React.CSSProperties = {
+    position: "absolute",
+    left: box.left,
+    top: box.top,
+    width: Math.max(box.width, 120),
+    height: Math.max(box.height, 16),
+    zIndex: 1000,
+    // Transparent wrapper; let the inner control carry the visual style
+    background: "transparent",
+    pointerEvents: "auto"
+  };
+
+  // Build inner control style from computed CSS
+  const controlStyle = buildInputStyleFromProbe(probe);
+
+  // Placeholder styling via dynamic class
+  const placeholderClass = React.useMemo(
+    () => `ph-${Math.random().toString(36).slice(2)}`,
+    []
+  );
+  const ph = probe.placeholderStyle || {};
+  const placeholderCss = `
+    .${placeholderClass}::placeholder {
+      ${ph.color ? `color: ${ph.color} !important;` : ""}
+      ${ph.opacity ? `opacity: ${ph.opacity} !important;` : ""}
+      ${ph.fontStyle ? `font-style: ${ph.fontStyle} !important;` : ""}
+      ${ph.fontWeight ? `font-weight: ${ph.fontWeight} !important;` : ""}
+      ${ph.fontSize ? `font-size: ${ph.fontSize} !important;` : ""}
+      ${ph.fontFamily ? `font-family: ${ph.fontFamily} !important;` : ""}
+      ${ph.letterSpacing ? `letter-spacing: ${ph.letterSpacing} !important;` : ""}
+    }
+  `;
+
+  if (ol.kind === "input") {
+    // Decide input vs textarea
+    const isTextarea = probe.tag === "textarea";
+    const commonProps = {
+      autoFocus: true,
+      className: placeholderClass,
+      placeholder: probe.placeholder ?? "",
+      defaultValue: ol.draftValue ?? probe.value ?? "",
+      onKeyDown: (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+        if (e.key === "Enter" && !isTextarea) {
+          onSubmit((e.target as HTMLInputElement | HTMLTextAreaElement).value, ol.draftLabel ?? null);
+        }
+        if (e.key === "Escape") onCancel();
+      },
+      onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+        ol.draftValue = e.target.value;
+      },
+      style: controlStyle,
+    } as const;
+
+    return (
+      <div style={wrapperStyle}>
+        {/* placeholder CSS injector */}
+        <style dangerouslySetInnerHTML={{ __html: placeholderCss }} />
+        {isTextarea ? (
+          <textarea {...commonProps} />
+        ) : (
+          <input {...commonProps} type={probe.type ?? "text"} />
+        )}
+
+        {/* Label & action row */}
+        <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8 }}>
+          <input
+            style={{ flex: 1, padding: 6, border: "1px solid #eee", borderRadius: 6 }}
+            placeholder="Optional label (e.g., username)"
+            defaultValue={ol.draftLabel ?? probe.labelText ?? ""}
+            onChange={(e) => (ol.draftLabel = e.target.value)}
+          />
+          <button
+            onClick={() =>
+              onSubmit(ol.draftValue ?? probe.value ?? "", ol.draftLabel ?? probe.labelText ?? null)
+            }
+          >
+            OK
+          </button>
+          <button onClick={onCancel}>Cancel</button>
+        </div>
+      </div>
+    );
+  }
+
+  // Confirm click overlay (unchanged)
+  return (
+    <div style={{
+      position: "absolute",
+      left: box.left,
+      top: Math.max(0, box.top - 8),
+      width: 160,
+      zIndex: 1000,
+      background: "white",
+      border: "1px solid #ddd",
+      borderRadius: 8,
+      padding: 8,
+      boxShadow: "0 6px 16px rgba(0,0,0,0.2)"
+    }}>
+      <div style={{ marginBottom: 6 }}>Click this?</div>
+      <div style={{ display: "flex", gap: 8, justifyContent: "center" }}>
+        <button onClick={() => onSubmit(undefined, ol.draftLabel ?? null)}>✔ Yes</button>
+        <button onClick={onCancel}>✖ No</button>
+      </div>
+      <input
+        style={{ marginTop: 6, width: "100%", padding: 6, border: "1px solid #eee", borderRadius: 6 }}
+        placeholder="Optional label"
+        defaultValue={ol.draftLabel ?? ""}
+        onChange={(e) => (ol.draftLabel = e.target.value)}
+      />
+    </div>
+  );
+}
+
 
   async function waitAndShot() {
     if (!sessionId) return;
@@ -485,6 +685,125 @@ export default function RemoteRunner() {
     await reviewPeek();
   }
 
+
+  function buildInputStyleFromProbe(p: Probe): React.CSSProperties {
+  const s = p.styles || {};
+  // Keep values as strings (e.g., "12px", "rgb(...)")
+  const st: React.CSSProperties = {
+    // box model
+    boxSizing: (s.boxSizing as any) || "border-box",
+    paddingTop: s.paddingTop, paddingRight: s.paddingRight,
+    paddingBottom: s.paddingBottom, paddingLeft: s.paddingLeft,
+
+    borderTopWidth: s.borderTopWidth, borderRightWidth: s.borderRightWidth,
+    borderBottomWidth: s.borderBottomWidth, borderLeftWidth: s.borderLeftWidth,
+    borderTopStyle: s.borderTopStyle as any, borderRightStyle: s.borderRightStyle as any,
+    borderBottomStyle: s.borderBottomStyle as any, borderLeftStyle: s.borderLeftStyle as any,
+    borderTopColor: s.borderTopColor, borderRightColor: s.borderRightColor,
+    borderBottomColor: s.borderBottomColor, borderLeftColor: s.borderLeftColor,
+
+    borderTopLeftRadius: s.borderTopLeftRadius, borderTopRightRadius: s.borderTopRightRadius,
+    borderBottomRightRadius: s.borderBottomRightRadius, borderBottomLeftRadius: s.borderBottomLeftRadius,
+
+    // visual
+    color: s.color,
+    backgroundColor: s.backgroundColor,
+    backgroundImage: s.backgroundImage,      // often 'none'
+    backgroundClip: s.backgroundClip as any, // e.g., 'padding-box'
+    outlineWidth: s.outlineWidth,
+    outlineStyle: s.outlineStyle as any,
+    outlineColor: s.outlineColor,
+    outlineOffset: s.outlineOffset,
+    boxShadow: s.boxShadow,
+    textShadow: s.textShadow,
+
+    // typography
+    fontFamily: s.fontFamily,
+    fontSize: s.fontSize,
+    fontWeight: s.fontWeight as any,
+    fontStyle: s.fontStyle as any,
+    fontStretch: s.fontStretch as any,
+    fontVariant: s.fontVariant as any,
+    lineHeight: s.lineHeight,
+    letterSpacing: s.letterSpacing,
+    textAlign: s.textAlign as any,
+    textTransform: s.textTransform as any,
+    textDecorationLine: s.textDecorationLine as any,
+    textDecorationStyle: s.textDecorationStyle as any,
+    textDecorationColor: s.textDecorationColor,
+
+    // caret & overflow
+    // (caretColor works on inputs/textareas)
+    caretColor: s.caretColor as any,
+    overflow: s.overflow as any,
+    overflowX: s.overflowX as any,
+    overflowY: s.overflowY as any,
+
+    // ensure it fills the overlay box
+    width: "100%",
+    height: "100%",
+  };
+
+  // Safety defaults for tiny targets
+  if (!st.paddingTop) st.paddingTop = "6px";
+  if (!st.paddingBottom) st.paddingBottom = "6px";
+  if (!st.paddingLeft) st.paddingLeft = "8px";
+  if (!st.paddingRight) st.paddingRight = "8px";
+
+  // If the element has zero border style/width, ensure something predictable
+  // (Otherwise browsers may treat undefined as medium)
+  if (!s.borderTopStyle && !s.borderTopWidth) {
+    st.border = "1px solid rgba(0,0,0,0.15)";
+  }
+
+  return st;
+}
+
+
+  async function handleClick(e: React.MouseEvent<HTMLImageElement>) {
+    if (!shot) return;
+    const coords = imageToPageCoords(e);
+
+    if (recordMode === "type") {
+        const p = await probeAt(coords);
+        if (!p) return;
+        const isTextField =
+          !!p.isTextControl || // NEW, trust backend classification
+          (p.tag === "input" && p.type && !["button","submit","checkbox","radio","file"].includes(p.type)) ||
+          p.tag === "textarea" ||
+          p.contentEditable;
+
+      if (!isTextField) {
+        // not an input—still allow typing, but tell user
+        console.warn("Clicked element is not a text field; showing input anyway");
+      }
+      setOverlay({ kind: "input", probe: p, draftValue: p.value ?? "", draftLabel: p.labelText ?? "" });
+      return;
+    }
+
+    if (recordMode === "confirm") {
+      const p = await probeAt(coords);
+      if (!p) return;
+      setOverlay({ kind: "confirm", probe: p });
+      return;
+    }
+
+    // default: your existing quick-prompt flow
+    const action = window.prompt("Action? (click/type/scroll)", "click");
+    if (!action) return;
+    if (action === "click") {
+      await sendStep({ type: "CLICK", coords, viewport, waitAfterMs: 300, timestamp: Date.now() } as Step);
+    } else if (action === "type") {
+      setRecordMode("type"); // switch to typed overlay for a better UX
+      const p = await probeAt(coords);
+      if (!p) return;
+      setOverlay({ kind: "input", probe: p, draftValue: "", draftLabel: "" });
+    } else if (action === "scroll") {
+      await sendStep({ type: "SCROLL", coords, deltaY: 400, viewport, waitAfterMs: 300, timestamp: Date.now() } as Step);
+    }
+  }
+
+
   // Clicking the screenshot in REVIEW mode → offer INSERT
   async function handleReviewClick(e: React.MouseEvent<HTMLImageElement>) {
     if (!shot) return;
@@ -646,16 +965,59 @@ export default function RemoteRunner() {
       {/* Screenshot & click handler changes with mode */}
       {shot && (
         <>
-          <img
-            onClick={recordingMode === "RECORD" ? handleRecordClick : handleReviewClick}
-            src={shotSrc}
-            alt="remote"
-            style={{
-              border: "1px solid #ccc",
-              maxWidth: "100%",
-              cursor: recordingMode === "RECORD" ? (mode === "select" ? "text" : "crosshair") : "copy",
-            }}
-          />
+          <div style={{ position: "relative" }}>
+            <img
+              id="shot-img"
+              onClick={handleClick}
+              src={shot?.base64Png ? `data:image/png;base64,${shot.base64Png}` : undefined}
+              alt="remote"
+              style={{
+                border: "1px solid #ccc",
+                maxWidth: "100%",
+                cursor: recordMode === "type" ? "text" : (recordMode === "confirm" ? "pointer" : "crosshair")
+              }}
+            />
+            {overlay && shot && (
+              <Overlay
+                ol={overlay}
+                shot={shot}
+                onCancel={() => setOverlay(null)}
+                onSubmit={async (value, label) => {
+                  const { probe } = overlay!;
+                  const coords = {
+                    // center of probed rect—good click/typing target
+                    x: Math.round(probe.rect.x + probe.rect.width / 2),
+                    y: Math.round(probe.rect.y + probe.rect.height / 2)
+                  };
+
+                  if (overlay!.kind === "input") {
+                    await sendStep({
+                      type: "TYPE",
+                      coords,
+                      text: value ?? "",
+                      label: label ?? null,
+                      pressEnter: false,
+                      viewport,
+                      waitAfterMs: 300,
+                      timestamp: Date.now()
+                    } as Step);
+                  } else {
+                    // confirm click path
+                    await sendStep({
+                      type: "CLICK",
+                      coords,
+                      viewport,
+                      waitAfterMs: 300,
+                      timestamp: Date.now()
+                    } as Step);
+                    // If you also want to persist a label on clicks, you can extend your Step type to include label for CLICK too.
+                  }
+                  setOverlay(null);
+                }}
+              />
+            )}
+          </div>
+
 
           {/* In REVIEW, show the form for inputs of the current pageChunk */}
           {recordingMode === "REVIEW" && review && (
@@ -699,6 +1061,13 @@ export default function RemoteRunner() {
                 <button onClick={() => reviewApply("SINGLE")}>Run This Step</button>
                 <button onClick={() => reviewApply("UNTIL_NAV")}>Run Until Next Page</button>
                 <button onClick={reviewSkip}>Skip</button>
+                <label>Mode:&nbsp;
+                  <select value={recordMode} onChange={e => setRecordMode(e.target.value as any)} disabled={!sessionId}>
+                    <option value="click">Click</option>
+                    <option value="type">Type</option>
+                    <option value="confirm">Confirm click</option>
+                  </select>
+                </label>
               </div>
             </div>
           )}
