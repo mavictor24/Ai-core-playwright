@@ -58,14 +58,42 @@ type Probe = {
 
 type Coords = { x: number; y: number };
 type Viewport = { width: number; height: number; deviceScaleFactor: number };
+// Optional – only if you have strict Step typing in the frontend
+type ElementFingerprint = {
+  dataTestId?: string;
+  id?: string;
+  role?: string;
+  label?: string;
+  placeholder?: string;
+  text?: string;
+  css?: string;
+  xpath?: string;
+  href?: string;
+  tag?: string;
+  classes?: string[];
+  nthOfType?: number;
+};
 
-type Step =
-  | { type: "NAVIGATE"; url: string; waitUntil?: "networkidle" | "domcontentloaded" | "load"; viewport: Viewport; waitAfterMs?: number; timestamp: number; label?: string | null }
-  | { type: "CLICK"; coords: Coords; viewport: Viewport; waitAfterMs?: number; timestamp: number; label?: string | null }
-  | { type: "TYPE"; coords: Coords; text: string; label?: string | null; pressEnter?: boolean; viewport: Viewport; waitAfterMs?: number; timestamp: number }
-  | { type: "SCROLL"; coords: Coords; deltaY?: number; viewport: Viewport; waitAfterMs?: number; timestamp: number; label?: string | null }
-  | { type: "WAIT"; waitAfterMs: number; viewport: Viewport; timestamp: number; label?: string | null }
-  | { type: "SELECT_TEXT"; coords: Coords; text?: string | null; viewport: Viewport; waitAfterMs?: number; timestamp: number; label?: string | null };
+type NavigateStep = Step & { type: "NAVIGATE"; url: string };
+
+function isNavigateStep(s: Step): s is NavigateStep {
+  return s.type === "NAVIGATE" && typeof s.url === "string";
+}
+
+type Step = {
+  type: "NAVIGATE" | "CLICK" | "TYPE" | "SCROLL" | "WAIT" | "SELECT_TEXT";
+  url?: string;
+  coords?: { x: number; y: number };
+  text?: string;
+  pressEnter?: boolean;
+  deltaY?: number;
+  waitUntil?: "networkidle" | "domcontentloaded" | "load";
+  waitAfterMs?: number;
+  viewport?: { width: number; height: number; deviceScaleFactor: number };
+  timestamp?: number;
+  label?: string | null;
+  fingerprint?: ElementFingerprint; // <- NEW optional
+};
 
 type RecordingMeta = {
   id?: string;
@@ -291,42 +319,42 @@ export default function RemoteRunner() {
   }
 
   function Overlay({
-  ol, shot, onCancel, onSubmit
-}: {
-  ol: NonNullable<typeof overlay>,
-  shot: ScreenshotResponse,
-  onCancel: () => void,
-  onSubmit: (value?: string, label?: string | null) => void,
-}) {
-  const imgEl = document.getElementById("shot-img") as HTMLImageElement | null;
-  if (!imgEl) return null;
+    ol, shot, onCancel, onSubmit
+  }: {
+    ol: NonNullable<typeof overlay>,
+    shot: ScreenshotResponse,
+    onCancel: () => void,
+    onSubmit: (value?: string, label?: string | null) => void,
+  }) {
+    const imgEl = document.getElementById("shot-img") as HTMLImageElement | null;
+    if (!imgEl) return null;
 
-  const { probe } = ol;
-  const box = pageRectToImageCss(probe.rect, imgEl, shot);
+    const { probe } = ol;
+    const box = pageRectToImageCss(probe.rect, imgEl, shot);
 
-  // Wrapper strictly matches the element’s (scaled) rect
-  const wrapperStyle: React.CSSProperties = {
-    position: "absolute",
-    left: box.left,
-    top: box.top,
-    width: Math.max(box.width, 120),
-    height: Math.max(box.height, 16),
-    zIndex: 1000,
-    // Transparent wrapper; let the inner control carry the visual style
-    background: "transparent",
-    pointerEvents: "auto"
-  };
+    // Wrapper strictly matches the element’s (scaled) rect
+    const wrapperStyle: React.CSSProperties = {
+      position: "absolute",
+      left: box.left,
+      top: box.top,
+      width: Math.max(box.width, 120),
+      height: Math.max(box.height, 16),
+      zIndex: 1000,
+      // Transparent wrapper; let the inner control carry the visual style
+      background: "transparent",
+      pointerEvents: "auto"
+    };
 
-  // Build inner control style from computed CSS
-  const controlStyle = buildInputStyleFromProbe(probe);
+    // Build inner control style from computed CSS
+    const controlStyle = buildInputStyleFromProbe(probe);
 
-  // Placeholder styling via dynamic class
-  const placeholderClass = React.useMemo(
-    () => `ph-${Math.random().toString(36).slice(2)}`,
-    []
-  );
-  const ph = probe.placeholderStyle || {};
-  const placeholderCss = `
+    // Placeholder styling via dynamic class
+    const placeholderClass = React.useMemo(
+      () => `ph-${Math.random().toString(36).slice(2)}`,
+      []
+    );
+    const ph = probe.placeholderStyle || {};
+    const placeholderCss = `
     .${placeholderClass}::placeholder {
       ${ph.color ? `color: ${ph.color} !important;` : ""}
       ${ph.opacity ? `opacity: ${ph.opacity} !important;` : ""}
@@ -338,85 +366,85 @@ export default function RemoteRunner() {
     }
   `;
 
-  if (ol.kind === "input") {
-    // Decide input vs textarea
-    const isTextarea = probe.tag === "textarea";
-    const commonProps = {
-      autoFocus: true,
-      className: placeholderClass,
-      placeholder: probe.placeholder ?? "",
-      defaultValue: ol.draftValue ?? probe.value ?? "",
-      onKeyDown: (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-        if (e.key === "Enter" && !isTextarea) {
-          onSubmit((e.target as HTMLInputElement | HTMLTextAreaElement).value, ol.draftLabel ?? null);
-        }
-        if (e.key === "Escape") onCancel();
-      },
-      onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-        ol.draftValue = e.target.value;
-      },
-      style: controlStyle,
-    } as const;
+    if (ol.kind === "input") {
+      // Decide input vs textarea
+      const isTextarea = probe.tag === "textarea";
+      const commonProps = {
+        autoFocus: true,
+        className: placeholderClass,
+        placeholder: probe.placeholder ?? "",
+        defaultValue: ol.draftValue ?? probe.value ?? "",
+        onKeyDown: (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+          if (e.key === "Enter" && !isTextarea) {
+            onSubmit((e.target as HTMLInputElement | HTMLTextAreaElement).value, ol.draftLabel ?? null);
+          }
+          if (e.key === "Escape") onCancel();
+        },
+        onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+          ol.draftValue = e.target.value;
+        },
+        style: controlStyle,
+      } as const;
 
-    return (
-      <div style={wrapperStyle}>
-        {/* placeholder CSS injector */}
-        <style dangerouslySetInnerHTML={{ __html: placeholderCss }} />
-        {isTextarea ? (
-          <textarea {...commonProps} />
-        ) : (
-          <input {...commonProps} type={probe.type ?? "text"} />
-        )}
+      return (
+        <div style={wrapperStyle}>
+          {/* placeholder CSS injector */}
+          <style dangerouslySetInnerHTML={{ __html: placeholderCss }} />
+          {isTextarea ? (
+            <textarea {...commonProps} />
+          ) : (
+            <input {...commonProps} type={probe.type ?? "text"} />
+          )}
 
-        {/* Label & action row */}
-        <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8 }}>
-          <input
-            style={{ flex: 1, padding: 6, border: "1px solid #eee", borderRadius: 6 }}
-            placeholder="Optional label (e.g., username)"
-            defaultValue={ol.draftLabel ?? probe.labelText ?? ""}
-            onChange={(e) => (ol.draftLabel = e.target.value)}
-          />
-          <button
-            onClick={() =>
-              onSubmit(ol.draftValue ?? probe.value ?? "", ol.draftLabel ?? probe.labelText ?? null)
-            }
-          >
-            OK
-          </button>
-          <button onClick={onCancel}>Cancel</button>
+          {/* Label & action row */}
+          <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8 }}>
+            <input
+              style={{ flex: 1, padding: 6, border: "1px solid #eee", borderRadius: 6 }}
+              placeholder="Optional label (e.g., username)"
+              defaultValue={ol.draftLabel ?? probe.labelText ?? ""}
+              onChange={(e) => (ol.draftLabel = e.target.value)}
+            />
+            <button
+              onClick={() =>
+                onSubmit(ol.draftValue ?? probe.value ?? "", ol.draftLabel ?? probe.labelText ?? null)
+              }
+            >
+              OK
+            </button>
+            <button onClick={onCancel}>Cancel</button>
+          </div>
         </div>
+      );
+    }
+
+    // Confirm click overlay (unchanged)
+    return (
+      <div style={{
+        position: "absolute",
+        left: box.left,
+        top: Math.max(0, box.top - 8),
+        width: 160,
+        zIndex: 1000,
+        background: "white",
+        border: "1px solid #ddd",
+        borderRadius: 8,
+        padding: 8,
+        boxShadow: "0 6px 16px rgba(0,0,0,0.2)"
+      }}>
+        <div style={{ marginBottom: 6 }}>Click this?</div>
+        <div style={{ display: "flex", gap: 8, justifyContent: "center" }}>
+          <button onClick={() => onSubmit(undefined, ol.draftLabel ?? null)}>✔ Yes</button>
+          <button onClick={onCancel}>✖ No</button>
+        </div>
+        <input
+          style={{ marginTop: 6, width: "100%", padding: 6, border: "1px solid #eee", borderRadius: 6 }}
+          placeholder="Optional label"
+          defaultValue={ol.draftLabel ?? ""}
+          onChange={(e) => (ol.draftLabel = e.target.value)}
+        />
       </div>
     );
   }
-
-  // Confirm click overlay (unchanged)
-  return (
-    <div style={{
-      position: "absolute",
-      left: box.left,
-      top: Math.max(0, box.top - 8),
-      width: 160,
-      zIndex: 1000,
-      background: "white",
-      border: "1px solid #ddd",
-      borderRadius: 8,
-      padding: 8,
-      boxShadow: "0 6px 16px rgba(0,0,0,0.2)"
-    }}>
-      <div style={{ marginBottom: 6 }}>Click this?</div>
-      <div style={{ display: "flex", gap: 8, justifyContent: "center" }}>
-        <button onClick={() => onSubmit(undefined, ol.draftLabel ?? null)}>✔ Yes</button>
-        <button onClick={onCancel}>✖ No</button>
-      </div>
-      <input
-        style={{ marginTop: 6, width: "100%", padding: 6, border: "1px solid #eee", borderRadius: 6 }}
-        placeholder="Optional label"
-        defaultValue={ol.draftLabel ?? ""}
-        onChange={(e) => (ol.draftLabel = e.target.value)}
-      />
-    </div>
-  );
-}
 
 
   async function waitAndShot() {
@@ -437,7 +465,7 @@ export default function RemoteRunner() {
       const step: Step = {
         type: "SELECT_TEXT",
         coords,
-        text: label,
+        text: label ? label : "",
         viewport,
         waitAfterMs: 0,
         timestamp: Date.now(),
@@ -538,9 +566,13 @@ export default function RemoteRunner() {
   // Load: read file → populate steps + meta → show meta box (createdAt appears)
   async function loadRecordingFromFile() {
     const name = window.prompt("Recording name (or filename.json) in 'recordings':", scriptName)?.trim() || scriptName;
-    const res = await fetch(`${API}/recordings/get?name=${encodeURIComponent(name)}`);
-    if (!res.ok) { alert("Failed to load recording"); return; }
-
+    const body = { nameOrPath: name.endsWith(".json") ? name : `${name}.json` };
+    const res = await fetch(`${API}/${sessionId}/replay/file`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+    })
+    const shot = await res.json();
+    setShot(shot);
+    setRecordingMode("RECORD");
     const env: StepsEnvelope = await res.json();
 
     // 2.1 Put steps + meta into state
@@ -553,9 +585,8 @@ export default function RemoteRunner() {
     setEditingDesc(m.description ?? "");
     setScriptName(name);
 
-    // 2.2 Figure out which URL to open
-    const firstNav = loadedSteps.find(s => s.type === "NAVIGATE") as Extract<Step, { type: "NAVIGATE" }> | undefined;
-    const urlToOpen = firstNav?.url || url;      // fall back to current url box if no NAVIGATE
+    const firstNav = loadedSteps.find(isNavigateStep);
+    const urlToOpen = firstNav?.url ?? url; // fallback to current box
     setUrl(urlToOpen || "about:blank");
 
     // 2.3 Ensure a session exists and is showing something
@@ -687,77 +718,77 @@ export default function RemoteRunner() {
 
 
   function buildInputStyleFromProbe(p: Probe): React.CSSProperties {
-  const s = p.styles || {};
-  // Keep values as strings (e.g., "12px", "rgb(...)")
-  const st: React.CSSProperties = {
-    // box model
-    boxSizing: (s.boxSizing as any) || "border-box",
-    paddingTop: s.paddingTop, paddingRight: s.paddingRight,
-    paddingBottom: s.paddingBottom, paddingLeft: s.paddingLeft,
+    const s = p.styles || {};
+    // Keep values as strings (e.g., "12px", "rgb(...)")
+    const st: React.CSSProperties = {
+      // box model
+      boxSizing: (s.boxSizing as any) || "border-box",
+      paddingTop: s.paddingTop, paddingRight: s.paddingRight,
+      paddingBottom: s.paddingBottom, paddingLeft: s.paddingLeft,
 
-    borderTopWidth: s.borderTopWidth, borderRightWidth: s.borderRightWidth,
-    borderBottomWidth: s.borderBottomWidth, borderLeftWidth: s.borderLeftWidth,
-    borderTopStyle: s.borderTopStyle as any, borderRightStyle: s.borderRightStyle as any,
-    borderBottomStyle: s.borderBottomStyle as any, borderLeftStyle: s.borderLeftStyle as any,
-    borderTopColor: s.borderTopColor, borderRightColor: s.borderRightColor,
-    borderBottomColor: s.borderBottomColor, borderLeftColor: s.borderLeftColor,
+      borderTopWidth: s.borderTopWidth, borderRightWidth: s.borderRightWidth,
+      borderBottomWidth: s.borderBottomWidth, borderLeftWidth: s.borderLeftWidth,
+      borderTopStyle: s.borderTopStyle as any, borderRightStyle: s.borderRightStyle as any,
+      borderBottomStyle: s.borderBottomStyle as any, borderLeftStyle: s.borderLeftStyle as any,
+      borderTopColor: s.borderTopColor, borderRightColor: s.borderRightColor,
+      borderBottomColor: s.borderBottomColor, borderLeftColor: s.borderLeftColor,
 
-    borderTopLeftRadius: s.borderTopLeftRadius, borderTopRightRadius: s.borderTopRightRadius,
-    borderBottomRightRadius: s.borderBottomRightRadius, borderBottomLeftRadius: s.borderBottomLeftRadius,
+      borderTopLeftRadius: s.borderTopLeftRadius, borderTopRightRadius: s.borderTopRightRadius,
+      borderBottomRightRadius: s.borderBottomRightRadius, borderBottomLeftRadius: s.borderBottomLeftRadius,
 
-    // visual
-    color: s.color,
-    backgroundColor: s.backgroundColor,
-    backgroundImage: s.backgroundImage,      // often 'none'
-    backgroundClip: s.backgroundClip as any, // e.g., 'padding-box'
-    outlineWidth: s.outlineWidth,
-    outlineStyle: s.outlineStyle as any,
-    outlineColor: s.outlineColor,
-    outlineOffset: s.outlineOffset,
-    boxShadow: s.boxShadow,
-    textShadow: s.textShadow,
+      // visual
+      color: s.color,
+      backgroundColor: s.backgroundColor,
+      backgroundImage: s.backgroundImage,      // often 'none'
+      backgroundClip: s.backgroundClip as any, // e.g., 'padding-box'
+      outlineWidth: s.outlineWidth,
+      outlineStyle: s.outlineStyle as any,
+      outlineColor: s.outlineColor,
+      outlineOffset: s.outlineOffset,
+      boxShadow: s.boxShadow,
+      textShadow: s.textShadow,
 
-    // typography
-    fontFamily: s.fontFamily,
-    fontSize: s.fontSize,
-    fontWeight: s.fontWeight as any,
-    fontStyle: s.fontStyle as any,
-    fontStretch: s.fontStretch as any,
-    fontVariant: s.fontVariant as any,
-    lineHeight: s.lineHeight,
-    letterSpacing: s.letterSpacing,
-    textAlign: s.textAlign as any,
-    textTransform: s.textTransform as any,
-    textDecorationLine: s.textDecorationLine as any,
-    textDecorationStyle: s.textDecorationStyle as any,
-    textDecorationColor: s.textDecorationColor,
+      // typography
+      fontFamily: s.fontFamily,
+      fontSize: s.fontSize,
+      fontWeight: s.fontWeight as any,
+      fontStyle: s.fontStyle as any,
+      fontStretch: s.fontStretch as any,
+      fontVariant: s.fontVariant as any,
+      lineHeight: s.lineHeight,
+      letterSpacing: s.letterSpacing,
+      textAlign: s.textAlign as any,
+      textTransform: s.textTransform as any,
+      textDecorationLine: s.textDecorationLine as any,
+      textDecorationStyle: s.textDecorationStyle as any,
+      textDecorationColor: s.textDecorationColor,
 
-    // caret & overflow
-    // (caretColor works on inputs/textareas)
-    caretColor: s.caretColor as any,
-    overflow: s.overflow as any,
-    overflowX: s.overflowX as any,
-    overflowY: s.overflowY as any,
+      // caret & overflow
+      // (caretColor works on inputs/textareas)
+      caretColor: s.caretColor as any,
+      overflow: s.overflow as any,
+      overflowX: s.overflowX as any,
+      overflowY: s.overflowY as any,
 
-    // ensure it fills the overlay box
-    width: "100%",
-    height: "100%",
-  };
+      // ensure it fills the overlay box
+      width: "100%",
+      height: "100%",
+    };
 
-  // Safety defaults for tiny targets
-  if (!st.paddingTop) st.paddingTop = "6px";
-  if (!st.paddingBottom) st.paddingBottom = "6px";
-  if (!st.paddingLeft) st.paddingLeft = "8px";
-  if (!st.paddingRight) st.paddingRight = "8px";
+    // Safety defaults for tiny targets
+    if (!st.paddingTop) st.paddingTop = "6px";
+    if (!st.paddingBottom) st.paddingBottom = "6px";
+    if (!st.paddingLeft) st.paddingLeft = "8px";
+    if (!st.paddingRight) st.paddingRight = "8px";
 
-  // If the element has zero border style/width, ensure something predictable
-  // (Otherwise browsers may treat undefined as medium)
-  if (!s.borderTopStyle && !s.borderTopWidth) {
-    st.border = "1px solid rgba(0,0,0,0.15)";
+    // If the element has zero border style/width, ensure something predictable
+    // (Otherwise browsers may treat undefined as medium)
+    if (!s.borderTopStyle && !s.borderTopWidth) {
+      st.border = "1px solid rgba(0,0,0,0.15)";
+    }
+
+    return st;
   }
-
-  return st;
-}
 
 
   async function handleClick(e: React.MouseEvent<HTMLImageElement>) {
@@ -765,13 +796,13 @@ export default function RemoteRunner() {
     const coords = imageToPageCoords(e);
 
     if (recordMode === "type") {
-        const p = await probeAt(coords);
-        if (!p) return;
-        const isTextField =
-          !!p.isTextControl || // NEW, trust backend classification
-          (p.tag === "input" && p.type && !["button","submit","checkbox","radio","file"].includes(p.type)) ||
-          p.tag === "textarea" ||
-          p.contentEditable;
+      const p = await probeAt(coords);
+      if (!p) return;
+      const isTextField =
+        !!p.isTextControl || // NEW, trust backend classification
+        (p.tag === "input" && p.type && !["button", "submit", "checkbox", "radio", "file"].includes(p.type)) ||
+        p.tag === "textarea" ||
+        p.contentEditable;
 
       if (!isTextField) {
         // not an input—still allow typing, but tell user
@@ -847,7 +878,7 @@ export default function RemoteRunner() {
       await reviewInsertStep({
         type: "SELECT_TEXT",
         coords,
-        text: label,
+        text: label ? label : "",
         viewport,
         waitAfterMs: 0,
         timestamp: Date.now(),

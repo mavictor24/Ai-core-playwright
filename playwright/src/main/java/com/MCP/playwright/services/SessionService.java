@@ -1,10 +1,10 @@
 package com.MCP.playwright.services;
 
-import com.MCP.playwright.controllers.SaveAllRequest;
 import com.MCP.playwright.dtos.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.microsoft.playwright.*;
+import com.microsoft.playwright.options.LoadState;
 import com.microsoft.playwright.options.WaitUntilState;
 import org.springframework.stereotype.Service;
 
@@ -14,13 +14,9 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.Base64;
-import java.util.Map;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
-
 
 @Service
 public class SessionService {
@@ -31,20 +27,16 @@ public class SessionService {
     private final ObjectMapper json = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
     private final Path recordingsDir = initRecordingsDir();
     private final ExecutorService replayExec = Executors.newCachedThreadPool();
-    public static record ReplayStatus(boolean running, int index, int total, String current, String error) {}
+
+    // ===== Session model =====
     static class Session {
         final BrowserContext ctx;
         final Page page;
-        StepsEnvelope history = new StepsEnvelope("1.0",newMeta("") ,new java.util.ArrayList<>());
-        final java.util.List<SelectionResult> selections = new java.util.ArrayList<>(); // NEW
-        final ReplayState replay = new ReplayState(); // ← add this
-
-        Session(BrowserContext ctx, Page page) {
-            this.ctx = ctx; this.page = page;
-        }
+        StepsEnvelope history = new StepsEnvelope("1.0", newMeta(null), new ArrayList<>());
+        final List<SelectionResult> selections = new ArrayList<>();
+        final ReplayState replay = new ReplayState();
+        Session(BrowserContext ctx, Page page) { this.ctx = ctx; this.page = page; }
     }
-
-
     static class ReplayState {
         volatile boolean running = false;
         volatile int index = 0;
@@ -55,9 +47,12 @@ public class SessionService {
     }
 
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
+    private final Map<String, ReviewState> reviews = new ConcurrentHashMap<>();
 
     public record CreateResult(String sessionId, ScreenshotResponse firstShot) {}
-    private final Map<String, ReviewState> reviews = new ConcurrentHashMap<>();
+    public record ReplayStatus(boolean running, int index, int total, String current, String error) {}
+
+    // ===== Public API =====
 
     public CreateResult createAndOpen(CreateSessionRequest req) {
         int width  = req.width()  != null ? req.width()  : 1280;
@@ -78,36 +73,20 @@ public class SessionService {
         }
 
         Session s = new Session(ctx, page);
-        if (s.history.meta() == null) {
-            s.history = new StepsEnvelope(
-                    "1.0",
-                    newMeta(req.url()),    // seed title with URL (optional)
-                    s.history.steps()
-            );
-        }
+        s.history = new StepsEnvelope("1.0", newMeta(req.url()), s.history.steps());
         String id = UUID.randomUUID().toString();
         sessions.put(id, s);
-
-        // record NAVIGATE step if provided
-        if (req.url() != null && !req.url().isBlank()) {
-            s.history.steps().add(new Step(
-                    StepType.NAVIGATE, req.url(), null, null, null, null, "networkidle", 0,
-                    new Viewport(width, height, dpr), System.currentTimeMillis(), ""
-            ));
-        }
-
         return new CreateResult(id, screenshot(id));
     }
 
     public ScreenshotResponse screenshot(String sessionId) {
         Session s = get(sessionId);
-        byte[] buf = s.page.screenshot(new Page.ScreenshotOptions().setFullPage(false));
-        String b64 = java.util.Base64.getEncoder().encodeToString(buf);
+        byte[] png = s.page.screenshot(new Page.ScreenshotOptions().setFullPage(false));
+        String b64 = Base64.getEncoder().encodeToString(png);
 
         int vpW = s.page.viewportSize().width;
         int vpH = s.page.viewportSize().height;
 
-        // devicePixelRatio can come back as Integer or Double — always treat as Number
         Object raw = s.page.evaluate("() => Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 1");
         double dpr = (raw instanceof Number) ? ((Number) raw).doubleValue() : 1.0;
 
@@ -116,20 +95,22 @@ public class SessionService {
 
     public ScreenshotResponse executeStep(String sessionId, Step step) {
         Session s = get(sessionId);
-        applyStep(s, step);
-        s.history.steps().add(step);
+        Step enriched = attachFingerprintIfMissing(sessionId, step);
+        applyStep(s, enriched);
+        s.history.steps().add(enriched);
         return screenshot(sessionId);
     }
 
     public ScreenshotResponse replay(String sessionId, StepsEnvelope steps) {
-        // Reset context to a fresh page so replay is deterministic
-        Session sOld = get(sessionId);
-        sOld.ctx.close();
+        // Re-create context for deterministic replay
+        Session old = get(sessionId);
+        try { old.ctx.close(); } catch (Throwable ignore) {}
 
-        BrowserContext ctx = browser.newContext(new Browser.NewContextOptions()
-                .setViewportSize(steps.steps().get(0).viewport().width(),
-                        steps.steps().get(0).viewport().height())
-                .setDeviceScaleFactor(steps.steps().get(0).viewport().deviceScaleFactor())
+        Viewport vp = steps.steps().isEmpty() ? new Viewport(1280, 800, 1.0) : steps.steps().get(0).viewport();
+        BrowserContext ctx = browser.newContext(
+                new Browser.NewContextOptions()
+                        .setViewportSize(vp.width(), vp.height())
+                        .setDeviceScaleFactor(vp.deviceScaleFactor())
         );
         Page page = ctx.newPage();
         Session s = new Session(ctx, page);
@@ -144,55 +125,273 @@ public class SessionService {
         return get(sessionId).history;
     }
 
+    public List<String> listRecordings() {
+        try {
+            if (!Files.exists(recordingsDir)) return List.of();
+            try (var stream = Files.list(recordingsDir)) {
+                return stream.filter(p -> p.toString().endsWith(".json"))
+                        .map(p -> p.getFileName().toString())
+                        .sorted()
+                        .toList();
+            }
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to list recordings", e);
+        }
+    }
+
+    public String saveHistoryToFile(String sessionId) {
+        Session s = get(sessionId);
+        try {
+            String stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"));
+            String base = (s.history.meta() != null && s.history.meta().title() != null && !s.history.meta().title().isBlank())
+                    ? sanitize(s.history.meta().title()) : "recording";
+            String name = base + "_" + stamp + ".json";
+            Path out = recordingsDir.resolve(name);
+            Files.createDirectories(out.getParent());
+            json.writeValue(out.toFile(), s.history);
+            return out.toAbsolutePath().toString();
+        } catch (Exception e) {
+            throw new RuntimeException("Failed saving history", e);
+        }
+    }
+
+    public StepsEnvelope loadStepsFromFile(String nameOrPath) {
+        try {
+            Path in = nameOrPath.contains(FileSystems.getDefault().getSeparator())
+                    ? Paths.get(nameOrPath) : recordingsDir.resolve(nameOrPath);
+            return json.readValue(in.toFile(), StepsEnvelope.class);
+        } catch (Exception e) {
+            throw new RuntimeException("Failed loading steps file", e);
+        }
+    }
+
+    /** Always returns PNG to avoid enum/version differences in Playwright. */
+    public byte[] screenshotBytes(String sessionId, int ignoredQuality) {
+        Session s = get(sessionId);
+        return s.page.screenshot(new Page.ScreenshotOptions().setFullPage(false));
+    }
+
+    // ===== Review helpers (match your controller names) =====
+
+    public ReviewState reviewStart(String sessionId) {
+        Session s = get(sessionId);
+        ReviewState st = new ReviewState();
+        st.plan = s.history; // public field on your class
+        st.index = 0;
+        st.running = false;
+        st.currentUrl = s.page.url();
+        reviews.put(sessionId, st);
+        return st;
+    }
+
+    public ReviewState reviewInsert(String sessionId, int at, Step newStep) {
+        ReviewState rs = getReview(sessionId);
+        Step enriched = attachFingerprintIfMissing(sessionId, newStep);
+        rs.plan.steps().add(Math.max(0, Math.min(at, rs.plan.steps().size())), enriched);
+        return rs;
+    }
+
+    public ReviewState reviewPatchStep(String sessionId, int index, Step patched) {
+        ReviewState rs = getReview(sessionId);
+        if (index < 0 || index >= rs.plan.steps().size()) throw new IndexOutOfBoundsException("index " + index);
+        Step enriched = attachFingerprintIfMissing(sessionId, patched);
+        rs.plan.steps().set(index, enriched);
+        return rs;
+    }
+
+    public ReviewState reviewDelete(String sessionId, int index) {
+        ReviewState rs = getReview(sessionId);
+        if (index < 0 || index >= rs.plan.steps().size()) throw new IndexOutOfBoundsException("index " + index);
+        rs.plan.steps().remove(index);
+        return rs;
+    }
+
+    public ScreenshotResponse reviewApplyAt(String sessionId, int index) {
+        ReviewState rs = getReview(sessionId);
+        if (index < 0 || index >= rs.plan.steps().size()) throw new IndexOutOfBoundsException("index " + index);
+        applyStep(get(sessionId), rs.plan.steps().get(index));
+        return screenshot(sessionId);
+    }
+
+    public ScreenshotResponse reviewPeekShot(String sessionId) { return screenshot(sessionId); }
+
+    // ===== Probing & selection =====
+
+    @SuppressWarnings("unchecked")
+    public ElementProbeResponse probeElementAt(String sessionId, int x, int y) {
+        Session s = get(sessionId);
+        Page page = s.page;
+
+        Map<String, Object> data = (Map<String, Object>) page.evaluate("""
+      ([x,y]) => {
+        const el = document.elementFromPoint(x,y);
+        if (!el) return null;
+
+        const r = el.getBoundingClientRect();
+        const styles = window.getComputedStyle(el);
+        const placeholderStyle = el.placeholder ? window.getComputedStyle(el, '::placeholder') : null;
+
+        const attrs = {};
+        for (const a of el.attributes ?? []) attrs[a.name] = a.value;
+
+        const roleAttr = el.getAttribute('role');
+        const role = roleAttr || (el.role || undefined);
+
+        const labelText = (() => {
+          const aria = el.getAttribute('aria-label');
+          if (aria) return aria;
+          const id = el.getAttribute('id');
+          if (id) {
+            const l = document.querySelector(`label[for="${id}"]`);
+            if (l) return l.innerText.trim();
+          }
+          const wl = el.closest('label');
+          if (wl) return wl.innerText.trim();
+          return undefined;
+        })();
+
+        const buildCss = (node) => {
+          if (!node || node.nodeType !== 1) return '';
+          if (node.id) return `#${CSS.escape(node.id)}`;
+          const tag = node.tagName.toLowerCase();
+          const cls = [...node.classList].map(c => '.' + CSS.escape(c)).join('');
+          let base = tag + cls;
+          const parent = node.parentElement;
+          if (!parent) return base;
+          const sameType = [...parent.children].filter(c => c.tagName === node.tagName);
+          if (sameType.length > 1) {
+            const idx = sameType.indexOf(node) + 1;
+            base += `:nth-of-type(${idx})`;
+          }
+          return base;
+        };
+
+        return {
+          tag: el.tagName.toLowerCase(),
+          type: el.type || undefined,
+          role,
+          selector: buildCss(el),
+          placeholder: el.placeholder || undefined,
+          labelText,
+          value: (el.tagName.toLowerCase() === 'input' || el.tagName.toLowerCase() === 'textarea') ? (el.value ?? undefined) : undefined,
+          href: (el.tagName.toLowerCase() === 'a') ? (el.getAttribute('href') || undefined) : undefined,
+          contentEditable: el.isContentEditable === true,
+          rect: { x: r.left, y: r.top, width: r.width, height: r.height },
+
+          // Your ElementMetrics record: offsetWidth/offsetHeight/clientWidth/clientHeight/scrollWidth/scrollHeight
+          metrics: {
+            offsetWidth: el.offsetWidth, offsetHeight: el.offsetHeight,
+            clientWidth: el.clientWidth, clientHeight: el.clientHeight,
+            scrollWidth: el.scrollWidth, scrollHeight: el.scrollHeight
+          },
+
+          styles: Object.fromEntries([...styles].map(k => [k, styles.getPropertyValue(k)])),
+          placeholderStyle: placeholderStyle ? Object.fromEntries([...placeholderStyle].map(k => [k, placeholderStyle.getPropertyValue(k)])) : undefined,
+          attrs,
+          isTextControl: ['input','textarea'].includes(el.tagName.toLowerCase())
+        };
+      }
+    """, Arrays.asList(x, y));
+
+        if (data == null) return null;
+
+        // Robust to exact record signature (constructor arity)
+        return json.convertValue(data, ElementProbeResponse.class);
+    }
+
+    // ===== Internals =====
+
     private Session get(String id) {
         Session s = sessions.get(id);
         if (s == null) throw new RuntimeException("Unknown session: " + id);
         return s;
     }
 
+    private static RecordingMeta newMeta(String url) {
+        long now = System.currentTimeMillis();
+        String title = (url == null || url.isBlank()) ? "Untitled" : url;
+        return new RecordingMeta(UUID.randomUUID().toString(), title, null, now, now);
+    }
+
+    private Path initRecordingsDir() {
+        try {
+            Path jarDir = Paths.get(SessionService.class.getProtectionDomain().getCodeSource().getLocation().toURI()).getParent();
+            Path dir = jarDir.resolve("recordings");
+            Files.createDirectories(dir);
+            return dir;
+        } catch (Exception ignore) {
+            try {
+                Path dir = Paths.get("recordings");
+                Files.createDirectories(dir);
+                return dir;
+            } catch (Exception e2) {
+                throw new RuntimeException("Cannot create recordings dir", e2);
+            }
+        }
+    }
+
+    private String sanitize(String s) {
+        return s.replaceAll("[^a-zA-Z0-9._-]", "_");
+    }
+
+    private ReviewState getReview(String sessionId) {
+        ReviewState rs = reviews.get(sessionId);
+        if (rs == null) throw new IllegalStateException("No active review for " + sessionId);
+        return rs;
+    }
+
+    // ----- Fingerprint support (selector-first replay, coords fallback) -----
+
+    private Step attachFingerprintIfMissing(String sessionId, Step step) {
+        if (step == null || step.fingerprint() != null || step.coords() == null) return step;
+        try {
+            ElementProbeResponse probe = probeElementAt(sessionId, step.coords().x(), step.coords().y());
+            ElementFingerprint fp = ElementFingerprintMapper.fromProbe(probe);
+            return new Step(
+                    step.type(), step.url(), step.coords(), step.text(), step.pressEnter(), step.deltaY(),
+                    step.waitUntil(), step.waitAfterMs(), step.viewport(), step.timestamp(), step.label(), fp
+            );
+        } catch (Exception e) {
+            return step; // still fine as coords-only
+        }
+    }
+
+    private Locator locatorFromStep(Page page, Step step) {
+        if (step == null || step.fingerprint() == null) return null;
+        return ElementLocatorResolver.resolve(page, step.fingerprint());
+    }
+
     private void applyStep(Session s, Step step) {
         Page page = s.page;
-
         try {
             switch (step.type()) {
                 case NAVIGATE -> {
-                    var opts = new Page.NavigateOptions()
-                            .setWaitUntil(com.microsoft.playwright.options.WaitUntilState.LOAD)
-                            .setTimeout(60_000);
-                    page.navigate(step.url(), opts);
-
-                    // Optional short polish: try network idle without blocking forever
-                    try {
-                        page.waitForLoadState(com.microsoft.playwright.options.LoadState.NETWORKIDLE,
-                                new Page.WaitForLoadStateOptions().setTimeout(4_000));
-                    } catch (PlaywrightException ignored) {}
+                    page.navigate(step.url(), new Page.NavigateOptions().setWaitUntil(WaitUntilState.LOAD).setTimeout(60_000));
+                    try { page.waitForLoadState(LoadState.NETWORKIDLE, new Page.WaitForLoadStateOptions().setTimeout(4_000)); } catch (PlaywrightException ignored) {}
                 }
                 case CLICK -> {
                     String before = page.url();
-
-                    // Perform the click
-                    page.mouse().move(step.coords().x(), step.coords().y());
-                    page.mouse().click(step.coords().x(), step.coords().y());
-
-                    // If navigation happens, wait for it (URL changed)
-                    try {
-                        page.waitForURL(u -> !u.equals(before),
-                                new Page.WaitForURLOptions().setTimeout(6_000)); // waits if it navigates
-                    } catch (PlaywrightException ignored) {
-                        // No URL change → stay on same page; that's fine
+                    boolean clicked = false;
+                    Locator loc = locatorFromStep(page, step);
+                    if (loc != null) {
+                        try { loc.click(new Locator.ClickOptions().setTimeout(10_000)); clicked = true; } catch (PlaywrightException ignored) {}
                     }
-
-                    // Then wait for DOM content to be ready and visible
-                    try {
-                        page.waitForLoadState(com.microsoft.playwright.options.LoadState.LOAD,
-                                new Page.WaitForLoadStateOptions().setTimeout(3_000));
-                    } catch (PlaywrightException ignored) {
-                        // LOAD didn't come in time; continue (we'll still screenshot)
+                    if (!clicked && step.coords() != null) {
+                        page.mouse().move(step.coords().x(), step.coords().y());
+                        page.mouse().click(step.coords().x(), step.coords().y());
                     }
+                    try { page.waitForURL(u -> !u.equals(before), new Page.WaitForURLOptions().setTimeout(6_000)); } catch (PlaywrightException ignored) {}
+                    try { page.waitForLoadState(LoadState.LOAD, new Page.WaitForLoadStateOptions().setTimeout(3_000)); } catch (PlaywrightException ignored) {}
                 }
                 case TYPE -> {
-                    page.mouse().click(step.coords().x(), step.coords().y());
-                    if (step.text() != null) page.keyboard().type(step.text());
+                    Locator loc = locatorFromStep(page, step);
+                    if (loc != null) {
+                        loc.click(new Locator.ClickOptions().setTimeout(10_000));
+                        if (step.text() != null) loc.type(step.text());
+                    } else if (step.coords() != null) {
+                        page.mouse().click(step.coords().x(), step.coords().y());
+                        if (step.text() != null) page.keyboard().type(step.text());
+                    }
                     if (Boolean.TRUE.equals(step.pressEnter())) page.keyboard().press("Enter");
                 }
                 case SCROLL -> {
@@ -204,704 +403,72 @@ public class SessionService {
                     page.waitForTimeout(ms);
                 }
                 case SELECT_TEXT -> {
-                    // Reuse step.text() as an optional label for this capture
-                    SelectionResult sel = selectTextAt(s, step.coords(), step.text());
+                    SelectionResult sel = selectTextAt(page, step.coords(), step.text());
                     s.selections.add(sel);
-                    // (No waiting needed; we still honor step.waitAfterMs below)
                 }
             }
-            if (step.waitAfterMs() != null && step.waitAfterMs() > 0) {
-                page.waitForTimeout(step.waitAfterMs());
-            }
+            if (step.waitAfterMs() != null && step.waitAfterMs() > 0) page.waitForTimeout(step.waitAfterMs());
         } catch (Exception e) {
             throw new RuntimeException("Failed to apply step: " + step.type(), e);
         }
     }
 
-    private Path initRecordingsDir() {
+    private SelectionResult selectTextAt(Page page, Coords coords, String label) {
         try {
-            // Try: folder next to the running JAR (or target/classes when in IDE)
-            Path jarDir = Paths.get(SessionService.class.getProtectionDomain()
-                    .getCodeSource().getLocation().toURI()).getParent();
-            Path dir = jarDir.resolve("recordings");
-            Files.createDirectories(dir); // creates parents if missing
-            return dir;
-        } catch (Exception ignore) {
-            // Fallback: working dir ./recordings
-            try {
-                Path dir = Paths.get("recordings");
-                Files.createDirectories(dir);
-                return dir;
-            } catch (Exception e2) {
-                throw new RuntimeException("Cannot create recordings dir", e2);
-            }
-        }
-    }
-
-    private static String sanitize(String name) {
-        return name.replaceAll("[^a-zA-Z0-9._-]", "_");
-    }
-
-    private static String timestamp() {
-        return DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").format(LocalDateTime.now());
-    }
-
-    public java.nio.file.Path saveHistoryToFile(String sessionId, String name, boolean overwrite) {
-        StepsEnvelope env = history(sessionId);
-
-        long now = System.currentTimeMillis();
-        RecordingMeta old = env.meta();
-        String id = old != null && old.id() != null ? old.id() : java.util.UUID.randomUUID().toString();
-        String title = old != null ? old.title() : null;
-        String desc  = old != null ? old.description() : null;
-        Long created = (old != null && old.createdAt() != null) ? old.createdAt() : now; // ← stamp on first save
-        Long updated = now;
-
-        StepsEnvelope toWrite = new StepsEnvelope(
-                env.version(),
-                new RecordingMeta(id, title, desc, created, updated),
-                env.steps()
-        );
-
-        // existing file naming code …
-        String base = sanitize(name == null || name.isBlank() ? ("script-" + timestamp()) : name);
-        java.nio.file.Path file = recordingsDir.resolve(base.endsWith(".json") ? base : (base + ".json"));
-
-        try {
-            if (!overwrite && java.nio.file.Files.exists(file)) {
-                file = recordingsDir.resolve(base + "-" + timestamp() + ".json");
-            }
-            json.writeValue(file.toFile(), toWrite);
-            return file;
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to save script to: " + file, e);
-        }
-    }
-
-
-    public java.util.List<String> listRecordings() {
-        try (var stream = Files.list(recordingsDir)) {
-            return stream.filter(p -> p.getFileName().toString().endsWith(".json"))
-                    .map(p -> p.getFileName().toString())
-                    .sorted()
-                    .toList();
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to list recordings", e);
-        }
-    }
-
-    public StepsEnvelope loadStepsFromFile(String nameOrPath) {
-        Path file = nameOrPath.contains(FileSystems.getDefault().getSeparator())
-                ? Paths.get(nameOrPath)
-                : recordingsDir.resolve(nameOrPath.endsWith(".json") ? nameOrPath : nameOrPath + ".json");
-
-        try {
-            return json.readValue(file.toFile(), StepsEnvelope.class);
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to read: " + file, e);
-        }
-    }
-
-    public ScreenshotResponse replayFromFile(String sessionId, String nameOrPath) {
-        StepsEnvelope env = loadStepsFromFile(nameOrPath);
-        return replay(sessionId, env); // your existing deterministic replay
-    }
-
-    @SuppressWarnings("unchecked")
-    private SelectionResult selectTextAt(Session s, Coords coords, String label) {
-        // JS: elementFromPoint for the topmost element; try caretRangeFromPoint/caretPositionFromPoint for exact word
-        String script = """
-        ({x, y}) => {
-          const el = document.elementFromPoint(x, y);
-          if (!el) return null;
-          const getCssPath = (e) => {
-            const path = [];
-            let cur = e, depth = 0;
-            while (cur && cur.nodeType === 1 && depth < 8) {
-              let s = cur.nodeName.toLowerCase();
-              if (cur.id) { s += '#' + cur.id; path.unshift(s); break; }
-              let i = 1, sib = cur;
-              while ((sib = sib.previousElementSibling)) if (sib.nodeName === cur.nodeName) i++;
-              s += ':nth-of-type(' + i + ')';
-              path.unshift(s);
-              cur = cur.parentElement; depth++;
-            }
-            return path.join('>');
-          };
-
-          let word = '';
-          const cr = (document.caretRangeFromPoint?.(x, y)) ??
-                     (document.caretPositionFromPoint?.(x, y) ?
-                       (() => { const cp = document.caretPositionFromPoint(x, y);
-                                const r = document.createRange(); r.setStart(cp.offsetNode, cp.offset);
-                                return r; })() : null);
-          if (cr && cr.startContainer && cr.startContainer.nodeType === Node.TEXT_NODE) {
-            const text = cr.startContainer.nodeValue || '';
-            let i = cr.startOffset, L = text.length, a = i, b = i;
-            while (a > 0 && !/\\s/.test(text[a-1])) a--;
-            while (b < L && !/\\s/.test(text[b])) b++;
-            word = text.slice(a, b);
-          }
-
-          const tag = el.tagName.toLowerCase();
-          const href = el.closest('a')?.getAttribute('href') || null;
-          let full = '';
-          if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-            full = el.value || el.placeholder || '';
-          } else {
-            full = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
-          }
-
-          return { text: full, word, selector: getCssPath(el), tag, href };
-        }
-    """;
-
-        Object result = s.page.evaluate(script, java.util.Map.of("x", coords.x(), "y", coords.y()));
-        if (result == null) {
-            return new SelectionResult(label, "", "", "", "", null, System.currentTimeMillis());
-        }
-        var map = (java.util.Map<String, Object>) result;
-        String text = map.get("text") != null ? map.get("text").toString() : "";
-        String word = map.get("word") != null ? map.get("word").toString() : "";
-        String selector = map.get("selector") != null ? map.get("selector").toString() : "";
-        String tag = map.get("tag") != null ? map.get("tag").toString() : "";
-        String href = map.get("href") != null ? map.get("href").toString() : null;
-
-        return new SelectionResult(label, text, word, selector, tag, href, System.currentTimeMillis());
-    }
-
-    public java.util.List<SelectionResult> selections(String sessionId) {
-        return java.util.List.copyOf(get(sessionId).selections);
-    }
-
-    public void clearSelections(String sessionId) {
-        get(sessionId).selections.clear();
-    }
-
-    public byte[] screenshotBytes(String sessionId, int quality) {
-        var s = get(sessionId);
-        return s.page.screenshot(new Page.ScreenshotOptions()
-                .setFullPage(false)
-                .setType(com.microsoft.playwright.options.ScreenshotType.JPEG)
-                .setQuality(quality));
-    }
-
-    public ReplayStatus startReplayAsync(String sessionId, StepsEnvelope steps) {
-        Session s = get(sessionId);
-        if (s.replay.running) throw new IllegalStateException("Replay already running for this session");
-        s.replay.running = true;
-        s.replay.index = 0;
-        s.replay.total = steps.steps().size();
-        s.replay.current = null;
-        s.replay.error = null;
-        s.replay.cancel.set(false);
-
-        replayExec.submit(() -> {
-            try {
-                for (int i = 0; i < steps.steps().size(); i++) {
-                    if (s.replay.cancel.get()) break;
-                    Step st = steps.steps().get(i);
-                    s.replay.index = i;
-                    s.replay.current = st.type().name();
-                    applyStep(s, st);                   // reuse your existing logic
-                    // optional: a tiny breather so the UI can poll between steps
-                    try { s.page.waitForTimeout(120); } catch (Exception ignore) {}
-                }
-                // keep the recorded history in sync (optional)
-                s.history = steps;
-            } catch (Exception ex) {
-                s.replay.error = ex.toString();
-            } finally {
-                s.replay.running = false;
-                s.replay.current = null;
-            }
-        });
-
-        return replayStatus(sessionId);
-    }
-
-    public ReplayStatus replayStatus(String sessionId) {
-        Session s = get(sessionId);
-        return new ReplayStatus(s.replay.running, s.replay.index, s.replay.total, s.replay.current, s.replay.error);
-    }
-
-    public void cancelReplay(String sessionId) {
-        Session s = get(sessionId);
-        s.replay.cancel.set(true);
-    }
-
-    private static RecordingMeta newMeta(String maybeTitleOrUrl) {
-        long now = System.currentTimeMillis();
-        return new RecordingMeta(
-                java.util.UUID.randomUUID().toString(),
-                maybeTitleOrUrl,       // or null; you can set a better title later
-                null,                  // description starts empty
-                now,
-                now
-        );
-    }
-
-    public RecordingMeta getMeta(String sessionId) {
-        var s = get(sessionId);
-        return s.history.meta();
-    }
-
-    public RecordingMeta updateDescription(String sessionId, String description) {
-        var s = get(sessionId);
-        var old = s.history.meta();
-        var now = System.currentTimeMillis();
-        var updated = new RecordingMeta(
-                old != null ? old.id() : java.util.UUID.randomUUID().toString(),
-                old != null ? old.title() : null,
-                description,
-                old != null ? old.createdAt() : now,
-                now
-        );
-        s.history = new StepsEnvelope(s.history.version(), updated, s.history.steps());
-        return updated;
-    }
-
-    public RecordingMeta updateFileDescription(String nameOrPath, String description) {
-        var env = loadStepsFromFile(nameOrPath);
-        var old = env.meta();
-        long now = System.currentTimeMillis();
-        var updatedMeta = new RecordingMeta(
-                old != null && old.id() != null ? old.id() : java.util.UUID.randomUUID().toString(),
-                old != null ? old.title() : null,
-                description,
-                old != null ? old.createdAt() : now,
-                now
-        );
-        var newEnv = new StepsEnvelope(env.version(), updatedMeta, env.steps());
-
-        // overwrite the same file
-        var file = nameOrPath.contains(java.nio.file.FileSystems.getDefault().getSeparator())
-                ? java.nio.file.Paths.get(nameOrPath)
-                : recordingsDir.resolve(nameOrPath.endsWith(".json") ? nameOrPath : nameOrPath + ".json");
-        try {
-            json.writeValue(file.toFile(), newEnv);
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to write: " + file, e);
-        }
-        return updatedMeta;
-    }
-
-    public RecordingMeta updateSessionMeta(String sessionId, MetaPatch patch) {
-        Session s = get(sessionId);
-        RecordingMeta old = s.history.meta();
-        long now = System.currentTimeMillis();
-
-        String id = old != null && old.id() != null ? old.id() : java.util.UUID.randomUUID().toString();
-        String title = patch.title() != null ? patch.title() : (old != null ? old.title() : null);
-        String desc  = patch.description() != null ? patch.description() : (old != null ? old.description() : null);
-        Long created = old != null ? old.createdAt() : null; // keep null during recording
-        Long updated = now;                                   // bump updatedAt on edit
-
-        RecordingMeta meta = new RecordingMeta(id, title, desc, created, updated);
-        s.history = new StepsEnvelope(s.history.version(), meta, s.history.steps());
-        return meta;
-    }
-
-    public RecordingMeta updateFileMeta(String nameOrPath, MetaPatch patch) {
-        StepsEnvelope env = loadStepsFromFile(nameOrPath);
-        RecordingMeta old = env.meta();
-        long now = System.currentTimeMillis();
-
-        String id = old != null && old.id() != null ? old.id() : java.util.UUID.randomUUID().toString();
-        String title = patch.title() != null ? patch.title() : (old != null ? old.title() : null);
-        String desc  = patch.description() != null ? patch.description() : (old != null ? old.description() : null);
-        Long created = (old != null && old.createdAt() != null) ? old.createdAt() : now; // set if missing
-        Long updated = now;
-
-        StepsEnvelope updatedEnv = new StepsEnvelope(
-                env.version(),
-                new RecordingMeta(id, title, desc, created, updated),
-                env.steps()
-        );
-
-        java.nio.file.Path file = nameOrPath.contains(java.nio.file.FileSystems.getDefault().getSeparator())
-                ? java.nio.file.Paths.get(nameOrPath)
-                : recordingsDir.resolve(nameOrPath.endsWith(".json") ? nameOrPath : nameOrPath + ".json");
-
-        try {
-            json.writeValue(file.toFile(), updatedEnv);
-            return updatedEnv.meta();
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to write: " + file, e);
-        }
-    }
-
-    public Path saveAllToFile(String sessionId, String name, SaveAllRequest body) {
-        // Build meta with timestamps
-        long now = System.currentTimeMillis();
-
-        // Try to preserve createdAt if file already exists
-        String base = sanitize(name == null || name.isBlank() ? ("script-" + timestamp()) : name);
-        Path file = recordingsDir.resolve(base.endsWith(".json") ? base : (base + ".json"));
-
-        RecordingMeta existingMeta = null;
-        if (Files.exists(file)) {
-            try {
-                StepsEnvelope existing = json.readValue(file.toFile(), StepsEnvelope.class);
-                existingMeta = existing.meta();
-            } catch (Exception ignored) {}
-        }
-
-        RecordingMeta newMeta = new RecordingMeta(
-                (existingMeta != null && existingMeta.id() != null) ? existingMeta.id() : sessionId,
-                body.title(),
-                body.description(),
-                (existingMeta != null && existingMeta.createdAt() != null) ? existingMeta.createdAt() : now,
-                now
-        );
-
-        StepsEnvelope env = new StepsEnvelope("1.0", newMeta,body.steps() );
-
-        try {
-            json.writeValue(file.toFile(), env);
-            // also replace in-memory session history so future actions reflect these edits
-            Session s = get(sessionId);
-            s.history = env;
-            return file;
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to save script to: " + file, e);
-        }
-    }
-
-    /** Save an envelope directly (used when editing a file without an active session) */
-    public Path saveEnvelopeToFile(String nameOrPath, StepsEnvelope incoming) {
-        Path file = nameOrPath.contains(FileSystems.getDefault().getSeparator())
-                ? Paths.get(nameOrPath)
-                : recordingsDir.resolve(nameOrPath.endsWith(".json") ? nameOrPath : nameOrPath + ".json");
-
-        long now = System.currentTimeMillis();
-        RecordingMeta metaIn = incoming.meta();
-
-        // Preserve createdAt if the file exists, else stamp it now
-        Long createdAt = null;
-        RecordingMeta existingMeta = null;
-        if (Files.exists(file)) {
-            try {
-                StepsEnvelope existing = json.readValue(file.toFile(), StepsEnvelope.class);
-                existingMeta = existing.meta();
-                createdAt = (existingMeta != null) ? existingMeta.createdAt() : null;
-            } catch (Exception ignored) {}
-        }
-        if (createdAt == null) createdAt = (metaIn != null && metaIn.createdAt() != null) ? metaIn.createdAt() : now;
-
-        RecordingMeta merged = new RecordingMeta(
-                (metaIn != null && metaIn.id() != null) ? metaIn.id() : (existingMeta != null ? existingMeta.id() : null),
-                (metaIn != null) ? metaIn.title() : null,
-                (metaIn != null) ? metaIn.description() : null,
-                createdAt,
-                now
-        );
-
-        StepsEnvelope out = new StepsEnvelope(
-                (incoming.version() != null) ? incoming.version() : "1.0",
-                merged
-                ,incoming.steps()
-        );
-
-        try {
-            json.writeValue(file.toFile(), out);
-            return file;
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to save envelope to: " + file, e);
-        }
-    }
-
-    private boolean isCheckpoint(Step st) {
-        return st.type() == StepType.NAVIGATE;
-    }
-
-    private boolean clickCausedNavigation(Page page, String beforeUrl) {
-        try {
-            page.waitForURL(u -> !u.equals(beforeUrl),
-                    new Page.WaitForURLOptions().setTimeout(2000)); // short, non-blocking-ish
-            return true;
-        } catch (PlaywrightException e) {
-            return false;
-        }
-    }
-    public ReviewState reviewInit(String sessionId, StepsEnvelope steps, boolean resetContext) {
-        // Optionally reset the context so review starts clean:
-        if (resetContext) {
-            Session old = get(sessionId);
-            old.ctx.close();
-            // match viewport of first step
-            Viewport vp = steps.steps().get(0).viewport();
-            BrowserContext ctx = browser.newContext(new Browser.NewContextOptions()
-                    .setViewportSize(vp.width(), vp.height())
-                    .setDeviceScaleFactor(vp.deviceScaleFactor()));
-            Page page = ctx.newPage();
-            sessions.put(sessionId, new Session(ctx, page));
-        }
-        ReviewState rs = new ReviewState();
-        rs.plan = steps;
-        rs.index = 0;
-        rs.running = false;
-        rs.currentUrl = get(sessionId).page.url();
-        reviews.put(sessionId, rs);
-        // (Optional) execute initial NAVIGATE if your first step is NAVIGATE:
-        return rs;
-    }
-
-    public static record ReviewPeekResponse(
-            int index, int total, Step current,
-            java.util.List<Step> pageChunk, ScreenshotResponse screenshot, String url
-    ) {}
-
-    public ReviewPeekResponse reviewPeek(String sessionId) {
-        Session s = get(sessionId);
-        ReviewState rs = reviews.get(sessionId);
-        Step cur = rs.plan.steps().get(rs.index);
-        // Gather TYPE steps until next checkpoint to present editable inputs:
-        var chunk = new java.util.ArrayList<Step>();
-        for (int i = rs.index; i < rs.plan.steps().size(); i++) {
-            Step st = rs.plan.steps().get(i);
-            if (i > rs.index && isCheckpoint(st)) break;
-            chunk.add(st);
-            if (st.type() == StepType.NAVIGATE) break;
-        }
-        ScreenshotResponse shot = screenshot(sessionId);
-        return new ReviewPeekResponse(rs.index, rs.total(), cur, chunk, shot, s.page.url());
-    }
-
-    public ReviewPeekResponse reviewApply(String sessionId, String mode,
-                                          java.util.Map<Integer, String> typeEdits // map of absolute stepIndex -> new text
-    ) {
-        Session sess = get(sessionId);
-        ReviewState rs = reviews.get(sessionId);
-        var steps = rs.plan.steps();
-
-        // Apply edits (only TYPE) *in memory*:
-        if (typeEdits != null && !typeEdits.isEmpty()) {
-            for (var e : typeEdits.entrySet()) {
-                int idx = e.getKey();
-                if (idx >=0 && idx < steps.size()) {
-                    Step st = steps.get(idx);
-                    if (st.type() == StepType.TYPE) {
-                        steps.set(idx, new Step(
-                                st.type(), st.url(), st.coords(), e.getValue(), st.pressEnter(),
-                                st.deltaY(), st.waitUntil(), st.waitAfterMs(),
-                                st.viewport(), st.timestamp(), st.label()  // include label if your Step supports it
-                        ));
-                    }
-                }
-            }
-        }
-
-        int start = rs.index;
-        int end = start;
-
-        if ("SINGLE".equalsIgnoreCase(mode)) {
-            applyStep(sess, steps.get(end));
-            end++;
-        } else { // UNTIL_NAV
-            String before = sess.page.url();
-            while (end < steps.size()) {
-                Step st = steps.get(end);
-                applyStep(sess, st);
-                end++;
-                if (st.type() == StepType.NAVIGATE) break;
-                if (st.type() == StepType.CLICK && clickCausedNavigation(sess.page, before)) break;
-            }
-        }
-
-        rs.index = Math.min(end, steps.size() - 1);
-        rs.currentUrl = sess.page.url();
-        return reviewPeek(sessionId); // peek next step & screenshot
-    }
-
-    public ReviewState reviewSkip(String sessionId) {
-        ReviewState rs = reviews.get(sessionId);
-        rs.index = Math.min(rs.index + 1, rs.total() - 1);
-        return rs;
-    }
-
-    public ReviewState reviewInsert(String sessionId, int atIndex, Step newStep) {
-        ReviewState rs = reviews.get(sessionId);
-        rs.plan.steps().add(atIndex, newStep);
-        if (atIndex <= rs.index) rs.index++; // keep cursor on same logical item
-        return rs;
-    }
-
-    public ReviewState reviewPatchStep(String sessionId, int index, Step patched) {
-        ReviewState rs = reviews.get(sessionId);
-        rs.plan.steps().set(index, patched);
-        return rs;
-    }
-
-    @SuppressWarnings("unchecked")
-    public ElementProbeResponse probeElementAt(String sessionId, int x, int y) {
-        Session s = get(sessionId);
-        Page page = s.page;
-
-        Map<String, Object> data = (Map<String, Object>) page.evaluate("""
+            int x = coords.x(), y = coords.y();
+            page.mouse().move(x, y);
+            page.mouse().click(x, y, new Mouse.ClickOptions().setClickCount(3));
+            String fullText = (String) page.evaluate("() => window.getSelection()?.toString() ?? ''");
+            // Try to get the word under cursor (best effort)
+            Map<String, Object> info = (Map<String, Object>) page.evaluate("""
         ([x,y]) => {
           const el = document.elementFromPoint(x,y);
-          if (!el) return null;
-
-          const r  = el.getBoundingClientRect();          // rendered box (transforms applied)
-          const cs = getComputedStyle(el);                // resolved CSS
-
-          const pick = (src, names) => {
-            const out = {};
-            for (const n of names) out[n] = src[n];
-            return out;
-          };
-
-          // Resolved CSS useful for cloning text inputs/areas
-          const styleProps = [
-            // box model
-            "boxSizing","display","visibility","opacity",
-            "width","height","minWidth","minHeight","maxWidth","maxHeight",
-            "marginTop","marginRight","marginBottom","marginLeft",
-            "paddingTop","paddingRight","paddingBottom","paddingLeft",
-            "borderTopWidth","borderRightWidth","borderBottomWidth","borderLeftWidth",
-            "borderTopStyle","borderRightStyle","borderBottomStyle","borderLeftStyle",
-            "borderTopColor","borderRightColor","borderBottomColor","borderLeftColor",
-            "borderTopLeftRadius","borderTopRightRadius","borderBottomRightRadius","borderBottomLeftRadius",
-            // outlines/effects
-            "outlineWidth","outlineStyle","outlineColor","outlineOffset","boxShadow","textShadow",
-            // colors/background
-            "color","backgroundColor","backgroundImage","backgroundClip",
-            // typography
-            "fontFamily","fontSize","fontWeight","fontStyle","fontStretch","fontVariant",
-            "lineHeight","letterSpacing","textAlign","textTransform",
-            "textDecorationLine","textDecorationStyle","textDecorationColor",
-            "whiteSpace","wordBreak","direction","writingMode",
-            // caret & overflow
-            "caretColor","overflow","overflowX","overflowY"
-          ];
-          const styles = pick(cs, styleProps);
-
-          // Placeholder style (if browser exposes ::placeholder)
-          let placeholderStyle = null;
-          try {
-            const ph = getComputedStyle(el, "::placeholder");
-            if (ph) {
-              placeholderStyle = pick(ph, [
-                "color","opacity","fontStyle","fontWeight","fontSize","fontFamily","letterSpacing"
-              ]);
-            }
-          } catch (e) { /* not supported in some engines */ }
-
-          // Metrics that ignore transforms (integers)
-          const metrics = {
-            offsetWidth:  el.offsetWidth,
-            offsetHeight: el.offsetHeight,
-            clientWidth:  el.clientWidth,
-            clientHeight: el.clientHeight,
-            scrollWidth:  el.scrollWidth,
-            scrollHeight: el.scrollHeight
-          };
-
-          // Simple CSS path
-          function cssPath(e){
-            if (!e) return "";
-            if (e.id) return e.tagName.toLowerCase() + "#" + e.id;
-            let sel = e.tagName.toLowerCase();
-            const p = e.parentElement;
-            if (!p) return sel;
-            const idx = Array.from(p.children).indexOf(e) + 1;
-            sel += ":nth-of-type(" + idx + ")";
-            return cssPath(p) + ">" + sel;
-          }
-
-          // Best-effort label
-          let labelText = "";
-          if (el.labels && el.labels.length) labelText = el.labels[0].innerText.trim();
-          if (!labelText) labelText = el.getAttribute("aria-label") || "";
-          if (!labelText) {
-            const lab = el.closest("label");
-            if (lab) labelText = lab.innerText.trim();
-          }
-
-          // Attributes relevant to behavior and a11y
-          const attrNames = [
-            "id","name","class","placeholder",
-            "autocomplete","inputmode","pattern","maxlength","minlength","size",
-            "dir","lang","list","step","min","max","form","wrap","cols","rows",
-            "aria-label","aria-labelledby","aria-describedby"
-          ];
-          const attrs = {};
-          for (const n of attrNames) {
-            const v = el.getAttribute(n);
-            if (v !== null) attrs[n] = v;
-          }
-
+          if (!el) return { word: null, tag: null, href: null, selector: null };
+          const r  = el.getBoundingClientRect();
           const tag = el.tagName.toLowerCase();
-          const isTextControl = tag === "input" || tag === "textarea";
-
-          return {
-            tag,
-            type: (el.type || "") + "",
-            role: el.getAttribute("role") || "",
-            selector: cssPath(el),
-            placeholder: el.getAttribute("placeholder") || "",
-            labelText,
-            value: (("value" in el) ? (el.value || "") : ""),
-            href: el.getAttribute("href") || "",
-            contentEditable: el.isContentEditable === true,
-            rect: { x: r.x, y: r.y, width: r.width, height: r.height },
-            metrics, styles, placeholderStyle, attrs, isTextControl
+          let word = null;
+          if (el.innerText) {
+            const text = el.innerText.trim();
+            const parts = text.split(/\\s+/);
+            word = parts.find(w => w && w.length > 0) || null;
+          }
+          const buildCss = (node) => {
+            if (!node || node.nodeType !== 1) return '';
+            if (node.id) return `#${CSS.escape(node.id)}`;
+            const tag = node.tagName.toLowerCase();
+            const cls = [...node.classList].map(c => '.' + CSS.escape(c)).join('');
+            let base = tag + cls;
+            const parent = node.parentElement;
+            if (!parent) return base;
+            const sameType = [...parent.children].filter(c => c.tagName === node.tagName);
+            if (sameType.length > 1) {
+              const idx = sameType.indexOf(node) + 1;
+              base += `:nth-of-type(${idx})`;
+            }
+            return base;
           };
+          const selector = buildCss(el);
+          const href = (tag === 'a') ? (el.getAttribute('href') || null) : null;
+          return { word, tag, href, selector };
         }
-        """, new Object[]{x, y});
+      """, Arrays.asList(x, y));
 
-        if (data == null) {
-            return new ElementProbeResponse(
-                    null,null,null,null,null,null,null,null,false,
-                    new ElementRect(0,0,0,0),
-                    new ElementMetrics(0,0,0,0,0,0),
-                    null,null,null,false
+            String word = info != null ? (String) info.get("word") : null;
+            String tag  = info != null ? (String) info.get("tag")  : null;
+            String href = info != null ? (String) info.get("href") : null;
+            String selector = info != null ? (String) info.get("selector") : null;
+
+            return new SelectionResult(
+                    label,
+                    fullText,
+                    word,
+                    selector,
+                    tag,
+                    href,
+                    System.currentTimeMillis()
             );
+        } catch (Exception e) {
+            throw new RuntimeException("Failed SELECT_TEXT", e);
         }
-
-        Map<String, Object> rect = (Map<String, Object>) data.get("rect");
-        ElementRect er = new ElementRect(
-                ((Number) rect.get("x")).doubleValue(),
-                ((Number) rect.get("y")).doubleValue(),
-                ((Number) rect.get("width")).doubleValue(),
-                ((Number) rect.get("height")).doubleValue()
-        );
-
-        Map<String, Object> m = (Map<String, Object>) data.get("metrics");
-        ElementMetrics metrics = new ElementMetrics(
-                ((Number) m.getOrDefault("offsetWidth", 0)).intValue(),
-                ((Number) m.getOrDefault("offsetHeight", 0)).intValue(),
-                ((Number) m.getOrDefault("clientWidth", 0)).intValue(),
-                ((Number) m.getOrDefault("clientHeight", 0)).intValue(),
-                ((Number) m.getOrDefault("scrollWidth", 0)).intValue(),
-                ((Number) m.getOrDefault("scrollHeight", 0)).intValue()
-        );
-
-        Map<String, String> styles = (Map<String, String>) data.get("styles");
-        Map<String, String> placeholderStyle = (Map<String, String>) data.get("placeholderStyle");
-        Map<String, String> attrs = (Map<String, String>) data.get("attrs");
-        boolean isTextControl = (Boolean) data.getOrDefault("isTextControl", false);
-
-        return new ElementProbeResponse(
-                (String) data.get("tag"),
-                (String) data.get("type"),
-                (String) data.get("role"),
-                (String) data.get("selector"),
-                (String) data.get("placeholder"),
-                (String) data.get("labelText"),
-                (String) data.get("value"),
-                (String) data.get("href"),
-                (Boolean) data.get("contentEditable"),
-                er,
-                metrics,
-                styles,
-                placeholderStyle,
-                attrs,
-                isTextControl
-        );
     }
-
-
-
 }

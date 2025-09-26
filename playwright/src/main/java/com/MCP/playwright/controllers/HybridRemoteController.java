@@ -1,0 +1,118 @@
+package com.MCP.playwright.controllers;
+
+import com.MCP.playwright.dtos.*;
+import com.MCP.playwright.services.HybridSessionService;
+import org.springframework.core.io.ByteArrayResource;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+
+@RestController
+@RequestMapping("/api/hybrid")
+public class HybridRemoteController {
+
+    private final HybridSessionService svc;
+
+    public HybridRemoteController(HybridSessionService svc) {
+        this.svc = svc;
+    }
+
+    @PostMapping(value = "/sessions", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+    public HybridSessionService.StartResult start(@RequestBody CreateSessionRequest req) {
+        return svc.createAndOpen(req);
+    }
+
+    @GetMapping(value = "/sessions/{sessionId}/screenshot", produces = MediaType.APPLICATION_JSON_VALUE)
+    public ScreenshotResponse screenshot(@PathVariable String sessionId,
+                                         @RequestParam(name = "fresh", required = false, defaultValue = "false") boolean fresh) {
+        return svc.screenshot(sessionId, fresh);
+    }
+
+    @PostMapping(value = "/sessions/{sessionId}/probe", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+    public ElementProbeResponse probe(@PathVariable String sessionId, @RequestBody Coords coords) {
+        return svc.probeElementAt(sessionId, coords.x(), coords.y());
+    }
+
+    @PostMapping(value = "/sessions/{sessionId}/steps", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+    public ScreenshotResponse step(@PathVariable String sessionId, @RequestBody HybridSessionService.HybridStep step) {
+        return svc.executeStep(sessionId, step);
+    }
+
+    @GetMapping(value = "/sessions/{sessionId}/steps", produces = MediaType.APPLICATION_JSON_VALUE)
+    public java.util.List<HybridSessionService.HybridStep> history(@PathVariable String sessionId) {
+        return svc.history(sessionId);
+    }
+
+    // ------ NEW: envelope/download/save ------
+
+    @GetMapping(value = "/sessions/{sessionId}/steps/envelope", produces = MediaType.APPLICATION_JSON_VALUE)
+    public HybridSessionService.HybridStepsEnvelope envelope(@PathVariable String sessionId) {
+        return svc.getEnvelope(sessionId);
+    }
+
+    @GetMapping(value = "/sessions/{sessionId}/steps/download", produces = MediaType.APPLICATION_OCTET_STREAM_VALUE)
+    public ResponseEntity<ByteArrayResource> download(@PathVariable String sessionId,
+                                                      @RequestParam(name = "name", required = false, defaultValue = "recording") String name) {
+        byte[] bytes = svc.getEnvelopeBytes(sessionId);
+        String filename = (name.endsWith(".json") ? name : name + ".json");
+        ByteArrayResource body = new ByteArrayResource(bytes);
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename*=UTF-8''" + urlEncode(filename))
+                .contentType(MediaType.parseMediaType("application/json"))
+                .contentLength(bytes.length)
+                .body(body);
+    }
+
+    @PostMapping(value = "/sessions/{sessionId}/steps/save", produces = MediaType.APPLICATION_JSON_VALUE)
+    public Map<String, String> save(@PathVariable String sessionId,
+                                    @RequestParam("name") String name) {
+        String path = svc.saveHistory(sessionId, name);
+        return java.util.Map.of("path", path);
+    }
+
+    @DeleteMapping("/sessions/{sessionId}")
+    public void stop(@PathVariable String sessionId) {
+        svc.destroy(sessionId);
+    }
+
+    // --------- Replay ---------
+
+    @PostMapping(value = "/sessions/{sessionId}/replay", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+    public HybridSessionService.ReplayReport replayJson(@PathVariable String sessionId,
+                                                        @RequestBody HybridSessionService.HybridStepsEnvelope env,
+                                                        @RequestParam(name = "from", required = false) Integer from,
+                                                        @RequestParam(name = "to", required = false) Integer to,
+                                                        @RequestParam(name = "delayMs", required = false) Integer delayMs,
+                                                        @RequestParam(name = "stopOnError", defaultValue = "true") boolean stopOnError) {
+        return svc.replay(sessionId, env, from, to, delayMs, stopOnError);
+    }
+
+    @PostMapping(value = "/sessions/{sessionId}/replay/file", consumes = MediaType.MULTIPART_FORM_DATA_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+    public HybridSessionService.ReplayReport replayFile(@PathVariable String sessionId,
+                                                        @RequestPart("file") MultipartFile file,
+                                                        @RequestParam(name = "from", required = false) Integer from,
+                                                        @RequestParam(name = "to", required = false) Integer to,
+                                                        @RequestParam(name = "delayMs", required = false) Integer delayMs,
+                                                        @RequestParam(name = "stopOnError", defaultValue = "true") boolean stopOnError) throws Exception {
+        return svc.replayFromFileUpload(sessionId, file.getInputStream(), from, to, delayMs, stopOnError);
+    }
+
+    @PostMapping(value = "/sessions/{sessionId}/replay/path", produces = MediaType.APPLICATION_JSON_VALUE)
+    public HybridSessionService.ReplayReport replayPath(@PathVariable String sessionId,
+                                                        @RequestParam("path") String path,
+                                                        @RequestParam(name = "from", required = false) Integer from,
+                                                        @RequestParam(name = "to", required = false) Integer to,
+                                                        @RequestParam(name = "delayMs", required = false) Integer delayMs,
+                                                        @RequestParam(name = "stopOnError", defaultValue = "true") boolean stopOnError) {
+        return svc.replayFromPath(sessionId, path, from, to, delayMs, stopOnError);
+    }
+
+    private static String urlEncode(String s) {
+        return java.net.URLEncoder.encode(s, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+}
