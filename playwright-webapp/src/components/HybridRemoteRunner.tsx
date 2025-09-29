@@ -77,6 +77,9 @@ function preferSelectorFromProbe(p?: ElementProbeResponse | null): Selector | un
   if (p.selector)     return { strategy: "css", value: p.selector };
 }
 
+// --- NEW: local UI state for typing with masking ---
+type TypeDraft = { coords: Coords; selector?: Selector; text: string; pressEnter: boolean; mask: boolean } | null;
+
 export default function HybridRemoteRunner() {
   const [url, setUrl] = useState("https://example.com");
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -94,6 +97,9 @@ export default function HybridRemoteRunner() {
   const [sbState, setSbState] = useState<StepByStepState | null>(null);
 
   const imgRef = useRef<HTMLImageElement>(null);
+
+  // --- NEW: typing panel state
+  const [typeDraft, setTypeDraft] = useState<TypeDraft>(null);
 
   const viewport: Viewport | null = useMemo(
     () => shot && ({ width: shot.width, height: shot.height, deviceScaleFactor: shot.deviceScaleFactor }) || null,
@@ -129,29 +135,70 @@ export default function HybridRemoteRunner() {
     const action = window.prompt("Action? (click/type/scroll/wait)", "click");
     if (!action) return;
 
-    let step: HybridStep | null = null;
     if (action === "click") {
       const probe = await api.probe(sessionId, coords);
       const selector = preferSelectorFromProbe(probe);
-      step = { type: "CLICK", coords, selector, viewport, waitAfterMs: 300, timestamp: Date.now() };
-    } else if (action === "type") {
-      const text = window.prompt("Text to type:", "") || "";
-      const pressEnter = window.confirm("Press Enter after typing?");
+      const step: HybridStep = { type: "CLICK", coords, selector, viewport, waitAfterMs: 300, timestamp: Date.now() };
+
+      setBusy(true);
+      try { setShot(await api.step(sessionId, step)); } finally { setBusy(false); }
+      return;
+    }
+
+    if (action === "type") {
       const probe = await api.probe(sessionId, coords);
       const selector = preferSelectorFromProbe(probe);
-      step = { type: "TYPE", coords, selector, text, pressEnter, viewport, waitAfterMs: 300, timestamp: Date.now() };
-    } else if (action === "scroll") {
-      const delta = parseInt(window.prompt("deltaY (px):", "400") || "400", 10);
-      step = { type: "SCROLL", coords, deltaY: isNaN(delta) ? 400 : delta, viewport, waitAfterMs: 300, timestamp: Date.now() };
-    } else if (action === "wait") {
-      const ms = parseInt(window.prompt("Wait (ms):", "1000") || "1000", 10);
-      step = { type: "WAIT", viewport, waitAfterMs: isNaN(ms) ? 1000 : ms, timestamp: Date.now() };
+
+      // open the side panel with mask checkbox (default: masked)
+      setTypeDraft({ coords, selector, text: "", pressEnter: false, mask: true });
+      return;
     }
-    if (!step) return;
+
+    if (action === "scroll") {
+      const delta = parseInt(window.prompt("deltaY (px):", "400") || "400", 10);
+      const step: HybridStep = { type: "SCROLL", coords, deltaY: isNaN(delta) ? 400 : delta, viewport, waitAfterMs: 300, timestamp: Date.now() };
+
+      setBusy(true);
+      try { setShot(await api.step(sessionId, step)); } finally { setBusy(false); }
+      return;
+    }
+
+    if (action === "wait") {
+      const ms = parseInt(window.prompt("Wait (ms):", "1000") || "1000", 10);
+      const step: HybridStep = { type: "WAIT", viewport, waitAfterMs: isNaN(ms) ? 1000 : ms, timestamp: Date.now() };
+
+      setBusy(true);
+      try { setShot(await api.step(sessionId, step)); } finally { setBusy(false); }
+      return;
+    }
+  };
+
+  // --- NEW: submit/cancel handlers for the typing panel
+  const submitTypeDraft = async () => {
+    if (!sessionId || !viewport || !typeDraft) return;
+    const { coords, selector, text, pressEnter } = typeDraft;
+
+    const step: HybridStep = {
+      type: "TYPE",
+      coords,
+      selector,
+      text,
+      pressEnter,
+      viewport,
+      waitAfterMs: 300,
+      timestamp: Date.now(),
+    };
 
     setBusy(true);
-    try { setShot(await api.step(sessionId, step)); } finally { setBusy(false); }
+    try {
+      setShot(await api.step(sessionId, step));
+      setTypeDraft(null);
+    } finally {
+      setBusy(false);
+    }
   };
+
+  const cancelTypeDraft = () => setTypeDraft(null);
 
   // Download JSON
   const downloadJson = async () => {
@@ -231,21 +278,6 @@ export default function HybridRemoteRunner() {
       </div>
 
       <div style={{ borderTop: "1px solid #eee", paddingTop: 12, marginTop: 12 }}>
-        <h3 style={{ margin: 0, marginBottom: 8, fontSize: 16 }}>Batch Replay (automatic)</h3>
-        <div style={{ display: "flex", gap: 12, alignItems: "center", marginBottom: 10 }}>
-          <input type="file" accept=".json,application/json" onChange={(e)=>setBatchFile(e.target.files?.[0] ?? null)} />
-          <label style={{ fontSize: 12 }}>Delay (ms): <input type="number" value={delayMs} onChange={(e)=>setDelayMs(parseInt(e.target.value||"0",10)||0)} style={{ width: 80, marginLeft: 6 }} /></label>
-          <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
-            <input type="checkbox" checked={stopOnError} onChange={(e)=>setStopOnError(e.target.checked)} />
-            Stop on error
-          </label>
-          <button onClick={doReplayBatch} disabled={!sessionId || !batchFile || busy} style={{ padding: "8px 12px" }}>
-            {busy ? "Replaying..." : "Replay File"}
-          </button>
-        </div>
-      </div>
-
-      <div style={{ borderTop: "1px solid #eee", paddingTop: 12, marginTop: 12 }}>
         <h3 style={{ margin: 0, marginBottom: 8, fontSize: 16 }}>Step-by-step Replay (manual)</h3>
         <div style={{ display: "flex", gap: 12, alignItems: "center", marginBottom: 10 }}>
           <input type="file" accept=".json,application/json" onChange={(e)=>setStepFile(e.target.files?.[0] ?? null)} />
@@ -261,7 +293,7 @@ export default function HybridRemoteRunner() {
       </div>
 
       {shot ? (
-        <div>
+        <div style={{ position: "relative" }}>
           <div style={{ position: "relative", border: "1px solid #ddd", borderRadius: 8, overflow: "hidden" }}>
             <img
               ref={imgRef}
@@ -274,6 +306,63 @@ export default function HybridRemoteRunner() {
           <div style={{ marginTop: 8, fontSize: 12, color: "#555" }}>
             Viewport: {shot.width}×{shot.height} @ dpr {shot.deviceScaleFactor}
           </div>
+
+          {/* --- TYPE PANEL (with “Mask as password”) --- */}
+          {typeDraft && (
+            <div style={{
+              position: "fixed", right: 20, bottom: 20, width: 360,
+              background: "#fff", border: "1px solid #e5e7eb", borderRadius: 10, boxShadow: "0 10px 30px rgba(0,0,0,.12)",
+              padding: 14, zIndex: 50
+            }}>
+              <div style={{ fontWeight: 600, marginBottom: 8 }}>Type into element</div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <label style={{ fontSize: 12, color: "#444" }}>Text</label>
+                <input
+                  type={typeDraft.mask ? "password" : "text"}
+                  value={typeDraft.text}
+                  onChange={(e)=>setTypeDraft({ ...typeDraft, text: e.target.value })}
+                  placeholder={typeDraft.mask ? "••••••••" : "Type here"}
+                  style={{ padding: "8px 10px", border: "1px solid #d1d5db", borderRadius: 8, outline: "none" }}
+                />
+
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "#333" }}>
+                  <input
+                    type="checkbox"
+                    checked={typeDraft.mask}
+                    onChange={(e)=>setTypeDraft({ ...typeDraft, mask: e.target.checked })}
+                  />
+                  Mask as password
+                </label>
+
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "#333" }}>
+                  <input
+                    type="checkbox"
+                    checked={typeDraft.pressEnter}
+                    onChange={(e)=>setTypeDraft({ ...typeDraft, pressEnter: e.target.checked })}
+                  />
+                  Press Enter after typing
+                </label>
+              </div>
+
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
+                <button onClick={cancelTypeDraft} style={{ padding: "8px 12px", border: "1px solid #e5e7eb", background: "#fff", borderRadius: 8 }}>
+                  Cancel
+                </button>
+                <button
+                  onClick={submitTypeDraft}
+                  disabled={busy || !typeDraft.text}
+                  style={{ padding: "8px 12px", background: "#2563eb", color: "#fff", borderRadius: 8, border: "none" }}
+                >
+                  {busy ? "Typing..." : "Type"}
+                </button>
+              </div>
+
+              <div style={{ marginTop: 8, fontSize: 11, color: "#6b7280" }}>
+                Masking hides the text in this UI only. The actual value is sent to the backend and recorded for replay.
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         <div style={{ color: "#666", padding: 8 }}>No screenshot yet. Start a session above.</div>
