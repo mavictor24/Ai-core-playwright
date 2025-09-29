@@ -482,8 +482,6 @@ public class HybridSessionService {
                 "({x,y})=>{ const el=document.elementFromPoint(x,y); if(!el) return null;"
                         + " const id=el.id; if(id) return {strategy:'id',value:id};"
                         + " const testId=el.getAttribute('data-testid')||el.getAttribute('data-test-id'); if(testId) return {strategy:'testId',value:testId};"
-                        + " const label=(el.labels&&el.labels[0]&&el.labels[0].innerText)||el.getAttribute('aria-label'); if(label) return {strategy:'label',value:label.trim()};"
-                        + " const ph=el.getAttribute('placeholder'); if(ph) return {strategy:'placeholder',value:ph};"
                         + " const role=el.getAttribute('role'); if(role) return {strategy:'role',value:role};"
                         + " function css(e){ if(!e||e===document.body) return 'body'; if(e.id) return '#'+CSS.escape(e.id);"
                         + "   let s=e.localName; if(e.classList.length && e.classList.length<=3) s+='.'+[...e.classList].map(c=>CSS.escape(c)).join('.');"

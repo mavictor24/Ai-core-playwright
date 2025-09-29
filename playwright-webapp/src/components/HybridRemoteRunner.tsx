@@ -6,7 +6,7 @@ type Coords = { x: number; y: number };
 type CreateSessionRequest = { url?: string | null; width?: number | null; height?: number | null; deviceScaleFactor?: number | null };
 type StartResult = { sessionId: string; screenshot: ScreenshotResponse };
 
-type Selector = { strategy: "id" | "label" | "testId" | "placeholder" | "text" | "css" | "xpath" | "role"; value: string };
+type Selector = { strategy: "id" | "testId" | "text" | "css" | "xpath" | "role"; value: string };
 type StepType = "NAVIGATE" | "CLICK" | "TYPE" | "SCROLL" | "WAIT";
 type HybridStep = {
   type: StepType; url?: string | null; coords?: Coords | null; text?: string | null; pressEnter?: boolean | null;
@@ -72,8 +72,6 @@ function preferSelectorFromProbe(p?: ElementProbeResponse | null): Selector | un
   const testId = a["data-testid"] || a["data-test-id"];
   // Prefer stable selectors; de-prioritize ADF ids with "::"
   if (testId)         return { strategy: "testId", value: testId };
-  if (p.labelText)    return { strategy: "label", value: p.labelText };
-  if (p.placeholder)  return { strategy: "placeholder", value: p.placeholder };
   if (p.role)         return { strategy: "role", value: p.role };
   if (a["id"] && !a["id"].includes("::")) return { strategy: "id", value: a["id"] };
   if (p.selector)     return { strategy: "css", value: p.selector };
