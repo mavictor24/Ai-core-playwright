@@ -1,5 +1,4 @@
 package com.MCP.playwright.services;
-
 import com.MCP.playwright.dtos.*;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -18,6 +17,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.*;
+import java.util.regex.Pattern;
 
 @Service
 public class HybridSessionService {
@@ -47,6 +47,7 @@ public class HybridSessionService {
 
     // ---------- Public API ----------
 
+    /** Create a session and, if url is provided, navigate there and store a NAVIGATE step as step #0. */
     public StartResult createAndOpen(CreateSessionRequest req) {
         int width  = (req.width()  != null) ? req.width()  : 1280;
         int height = (req.height() != null) ? req.height() : 800;
@@ -68,8 +69,23 @@ public class HybridSessionService {
             try {
                 page.navigate(req.url(), new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
             } catch (PlaywrightException ignored) {
-                // may still be loading — client can request "fresh" screenshot
+                // may still be loading — client can get a fresh screenshot
             }
+            // Record the starting NAVIGATE step as step #0 (so the file can navigate automatically later)
+            HybridStep nav = new HybridStep(
+                    StepType.NAVIGATE,
+                    req.url(),
+                    null, null, null,
+                    null,
+                    "domcontentloaded",
+                    300,
+                    new Viewport(width, height, dpr),
+                    System.currentTimeMillis(),
+                    "Start",
+                    null
+            );
+            s.history.add(nav);
+            s.startUrl = req.url();
         }
         ScreenshotResponse shot = screenshot(id, true); // immediate capture
         return new StartResult(id, shot);
@@ -152,7 +168,7 @@ public class HybridSessionService {
                         + "};"
                         + "}";
 
-        Object raw = page.evaluate(script, java.util.Map.of("x", x, "y", y));
+        Object raw = s.page.evaluate(script, java.util.Map.of("x", x, "y", y));
 
         if (raw == null) {
             return new ElementProbeResponse(
@@ -231,11 +247,11 @@ public class HybridSessionService {
         return get(sessionId).history;
     }
 
-    // ------ NEW: envelope & save/download support ------
+    // ------ Envelope & save/download ------
 
     public HybridStepsEnvelope getEnvelope(String sessionId) {
         Session s = get(sessionId);
-        return new HybridStepsEnvelope("hybrid-v1", java.util.List.copyOf(s.history));
+        return new HybridStepsEnvelope("hybrid-v1", s.startUrl, java.util.List.copyOf(s.history));
     }
 
     public byte[] getEnvelopeBytes(String sessionId) {
@@ -267,7 +283,7 @@ public class HybridSessionService {
         }
     }
 
-    // ---------- Replay ----------
+    // ---------- Batch Replay (existing) ----------
 
     public ReplayReport replay(String sessionId, HybridStepsEnvelope env,
                                Integer from, Integer to, Integer delayMs, boolean stopOnError) {
@@ -323,6 +339,62 @@ public class HybridSessionService {
         }
     }
 
+    // ---------- Step-by-step Replay (NEW) ----------
+
+    /** Load an envelope for step-by-step; pointer starts at -1 (before first step). */
+    public StepByStepState loadReplay(String sessionId, HybridStepsEnvelope env) {
+        Session s = get(sessionId);
+        s.replay = new ReplayCursor(env, -1);
+        // If no explicit startUrl in envelope, try to pick it from the first NAVIGATE step (if any)
+        if ((env.startUrl() == null || env.startUrl().isBlank()) && env.steps() != null && !env.steps().isEmpty()) {
+            HybridStep first = env.steps().get(0);
+            if (first.type() == StepType.NAVIGATE && first.url() != null) {
+                s.replay.startUrl = first.url();
+            }
+        } else {
+            s.replay.startUrl = env.startUrl();
+        }
+        return new StepByStepState(s.replay.index, env.steps() != null ? env.steps().size() : 0, s.replay.startUrl);
+    }
+
+    /** Reset pointer to -1 (before first step). */
+    public StepByStepState resetReplay(String sessionId) {
+        Session s = get(sessionId);
+        if (s.replay == null) throw new IllegalStateException("No replay loaded.");
+        s.replay.index = -1;
+        return new StepByStepState(s.replay.index, s.replay.total(), s.replay.startUrl);
+    }
+
+    /** Current pointer & metadata. */
+    public StepByStepState replayStatus(String sessionId) {
+        Session s = get(sessionId);
+        if (s.replay == null) throw new IllegalStateException("No replay loaded.");
+        return new StepByStepState(s.replay.index, s.replay.total(), s.replay.startUrl);
+    }
+
+    /** Execute the next step (index + 1); returns the new index and a screenshot. */
+    public StepByStepResult replayNext(String sessionId) {
+        Session s = get(sessionId);
+        if (s.replay == null) throw new IllegalStateException("No replay loaded.");
+        HybridStepsEnvelope env = s.replay.env;
+        int next = s.replay.index + 1;
+        if (env.steps() == null || next >= env.steps().size()) {
+            return new StepByStepResult(s.replay.index, env.steps() != null ? env.steps().size() : 0, true, null, "EOF", screenshot(sessionId, false));
+        }
+
+        HybridStep step = env.steps().get(next);
+        String err = null;
+        try {
+            applyStep(s, step);
+            s.replay.index = next;
+        } catch (Exception ex) {
+            err = ex.getMessage();
+            // do not advance pointer on failure
+        }
+        ScreenshotResponse shot = screenshot(sessionId, false);
+        return new StepByStepResult(s.replay.index, env.steps().size(), false, (err == null), err, shot);
+    }
+
     // ---------- Internals ----------
 
     private Session get(String sessionId) {
@@ -359,31 +431,23 @@ public class HybridSessionService {
         }
     }
 
-    private void clickWithFallback(Page page, HybridStep step) {
-        String before = page.url();
-        Locator loc = resolveLocator(page, step.selector());
-        boolean ok = false;
-        if (loc != null) {
-            try { loc.click(new Locator.ClickOptions().setTimeout(10_000)); ok = true; } catch (Exception ignore) {}
-        }
-        if (!ok && step.coords() != null) {
-            page.mouse().move(step.coords().x(), step.coords().y());
-            page.mouse().click(step.coords().x(), step.coords().y());
-        }
-        try { page.waitForURL(u -> !u.equals(before), new Page.WaitForURLOptions().setTimeout(6_000)); } catch (Exception ignore) {}
-        try { page.waitForLoadState(LoadState.LOAD, new Page.WaitForLoadStateOptions().setTimeout(3_000)); } catch (Exception ignore) {}
-    }
+    // ---- Robust locator pipeline (fast preflight + heal + coords fallback) ----
 
-    private void typeWithFallback(Page page, HybridStep step) {
-        Locator loc = resolveLocator(page, step.selector());
-        if (loc != null) {
-            loc.click(new Locator.ClickOptions().setTimeout(10_000));
-            if (step.text() != null) loc.type(step.text());
-        } else if (step.coords() != null) {
-            page.mouse().click(step.coords().x(), step.coords().y());
-            if (step.text() != null) page.keyboard().type(step.text());
+    private static String cssEscapeIdent(String s) {
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder out = new StringBuilder(s.length() * 2);
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            boolean first = (i == 0);
+            boolean ident =
+                    (ch >= 'a' && ch <= 'z') ||
+                            (ch >= 'A' && ch <= 'Z') ||
+                            (ch >= '0' && ch <= '9') ||
+                            ch == '-' || ch == '_';
+            if ((first && Character.isDigit(ch)) || !ident) out.append('\\').append(ch);
+            else out.append(ch);
         }
-        if (Boolean.TRUE.equals(step.pressEnter())) page.keyboard().press("Enter");
+        return out.toString();
     }
 
     private Locator resolveLocator(Page page, Selector sel) {
@@ -397,49 +461,98 @@ public class HybridSessionService {
                 case "label"       -> page.getByLabel(val);
                 case "placeholder" -> page.getByPlaceholder(val);
                 case "text"        -> page.getByText(val);
-                case "css"         -> page.locator(val);      // leave as-is for author-supplied CSS
+                case "css"         -> page.locator(val);
                 case "xpath"       -> page.locator("xpath=" + val);
                 case "role"        -> {
-                    com.microsoft.playwright.options.AriaRole role;
-                    try { role = com.microsoft.playwright.options.AriaRole.valueOf(val.toUpperCase()); }
-                    catch (Exception e) { role = null; }
+                    AriaRole role; try { role = AriaRole.valueOf(val.toUpperCase()); } catch (Exception e) { role = null; }
                     yield (role != null) ? page.getByRole(role) : null;
                 }
                 default -> null;
             };
-
-            // Trigger early parse/validation so we can gracefully fallback on parse errors
-            if (loc != null) {
-                try { loc.first().count(); } catch (Exception e) { return null; }
-            }
-            return loc;
+            if (loc == null) return null;
+            try { if (loc.first().count() == 0) return null; } catch (Exception e) { return null; }
+            return loc.first();
         } catch (Exception e) {
-            return null; // any parse error -> let caller fallback to coords
+            return null;
         }
     }
 
+    private Locator healSelector(Page page, int x, int y) {
+        String script =
+                "({x,y})=>{ const el=document.elementFromPoint(x,y); if(!el) return null;"
+                        + " const id=el.id; if(id) return {strategy:'id',value:id};"
+                        + " const testId=el.getAttribute('data-testid')||el.getAttribute('data-test-id'); if(testId) return {strategy:'testId',value:testId};"
+                        + " const label=(el.labels&&el.labels[0]&&el.labels[0].innerText)||el.getAttribute('aria-label'); if(label) return {strategy:'label',value:label.trim()};"
+                        + " const ph=el.getAttribute('placeholder'); if(ph) return {strategy:'placeholder',value:ph};"
+                        + " const role=el.getAttribute('role'); if(role) return {strategy:'role',value:role};"
+                        + " function css(e){ if(!e||e===document.body) return 'body'; if(e.id) return '#'+CSS.escape(e.id);"
+                        + "   let s=e.localName; if(e.classList.length && e.classList.length<=3) s+='.'+[...e.classList].map(c=>CSS.escape(c)).join('.');"
+                        + "   const p=e.parentElement; if(!p) return s; const sib=[...p.children].filter(c=>c.localName===e.localName);"
+                        + "   const idx=sib.indexOf(e)+1; return css(p)+' > '+s+`:nth-of-type(${idx})`; }"
+                        + " return {strategy:'css', value: css(el)}; }";
 
-    // Replace your old cssEscape with this:
-    private static String cssEscapeIdent(String s) {
-        if (s == null || s.isEmpty()) return "";
-        StringBuilder out = new StringBuilder(s.length() * 2);
-        for (int i = 0; i < s.length(); i++) {
-            char ch = s.charAt(i);
-            boolean isFirst = (i == 0);
-            boolean isIdentChar =
-                    (ch >= 'a' && ch <= 'z') ||
-                            (ch >= 'A' && ch <= 'Z') ||
-                            (ch >= '0' && ch <= '9') ||
-                            ch == '-' || ch == '_';
-            // If first char is digit, escape. Escape any non ident char (including ':', '.', spaces, etc.)
-            if ((isFirst && (ch >= '0' && ch <= '9')) || !isIdentChar) {
-                out.append('\\').append(ch);
-            } else {
-                out.append(ch);
+        Map<String, String> sel = evaluateSelectorProbeSafely(
+                page, script, java.util.Map.of("x", x, "y", y));
+
+        if (sel == null) return null;
+        return resolveLocator(page, new Selector(sel.get("strategy"), sel.get("value")));
+    }
+
+
+    private boolean tryClickFast(Locator loc) {
+        if (loc == null) return false;
+        try {
+            loc.click(new Locator.ClickOptions().setTimeout(300));
+            return true;
+        } catch (Exception ignore) { return false; }
+    }
+
+    private boolean tryFocusAndTypeFast(Locator loc, String text) {
+        if (loc == null) return false;
+        try {
+            loc.click(new Locator.ClickOptions().setTimeout(300));
+            if (text != null) {
+                try { loc.fill(text, new Locator.FillOptions().setTimeout(300)); }
+                catch (Exception e) { loc.type(text, new Locator.TypeOptions().setTimeout(300)); }
             }
-        }
-        return out.toString();
+            return true;
+        } catch (Exception ignore) { return false; }
     }
+
+    private void clickWithFallback(Page page, HybridStep step) {
+        String before = page.url();
+        boolean ok = tryClickFast(resolveLocator(page, step.selector()));
+
+        if (!ok && step.coords() != null) {
+            Locator healed = null;
+            try { healed = healSelector(page, step.coords().x(), step.coords().y()); } catch (Exception ignore) {}
+            ok = tryClickFast(healed);
+        }
+        if (!ok && step.coords() != null) {
+            page.mouse().move(step.coords().x(), step.coords().y());
+            page.mouse().click(step.coords().x(), step.coords().y());
+        }
+
+        // After click (login etc.), the page likely navigates. Keep waits short but tolerant.
+        try { page.waitForURL(u -> !u.equals(before), new Page.WaitForURLOptions().setTimeout(5000)); } catch (Exception ignore) {}
+        try { page.waitForLoadState(com.microsoft.playwright.options.LoadState.DOMCONTENTLOADED,
+                new Page.WaitForLoadStateOptions().setTimeout(5000)); } catch (Exception ignore) {}
+    }
+
+    private void typeWithFallback(Page page, HybridStep step) {
+        boolean ok = tryFocusAndTypeFast(resolveLocator(page, step.selector()), step.text());
+        if (!ok && step.coords() != null) {
+            Locator healed = null;
+            try { healed = healSelector(page, step.coords().x(), step.coords().y()); } catch (Exception ignore) {}
+            ok = tryFocusAndTypeFast(healed, step.text());
+        }
+        if (!ok && step.coords() != null) {
+            page.mouse().click(step.coords().x(), step.coords().y());
+            if (step.text() != null) page.keyboard().type(step.text());
+        }
+        if (Boolean.TRUE.equals(step.pressEnter())) page.keyboard().press("Enter");
+    }
+
 
     // ---------- DTOs (hybrid flow) ----------
 
@@ -459,8 +572,12 @@ public class HybridSessionService {
             String label,
             Selector selector
     ) {}
-    public record HybridStepsEnvelope(String version, java.util.List<HybridStep> steps) {}
+    public record HybridStepsEnvelope(String version, String startUrl, java.util.List<HybridStep> steps) {}
     public record ReplayReport(int total, int executed, int from, int to, Integer failedAt, String error, ScreenshotResponse finalScreenshot) {}
+
+    // Step-by-step DTOs
+    public record StepByStepState(int index, int total, String startUrl) {}
+    public record StepByStepResult(int index, int total, boolean eof, Boolean success, String error, ScreenshotResponse screenshot) {}
 
     // ---------- Session holder ----------
     static class Session {
@@ -472,6 +589,8 @@ public class HybridSessionService {
         final double deviceScaleFactor;
         final java.util.List<HybridStep> history;
         volatile long lastUsed = System.currentTimeMillis();
+        String startUrl; // set at create if any
+        ReplayCursor replay;
 
         Session(BrowserContext ctx, Page page, int w, int h, double dpr) {
             this.ctx = ctx;
@@ -484,12 +603,44 @@ public class HybridSessionService {
         }
     }
 
+    static class ReplayCursor {
+        final HybridStepsEnvelope env;
+        volatile int index; // -1 before first
+        String startUrl;
+        ReplayCursor(HybridStepsEnvelope env, int index) { this.env = env; this.index = index; }
+        int total() { return env.steps() == null ? 0 : env.steps().size(); }
+    }
+
     // ---------- utils ----------
     private static String sanitizeFilename(String name) {
         String n = (name == null || name.isBlank()) ? "recording" : name.trim();
-        n = n.replaceAll("[\\\\/:*?\"<>|]", "_");
+        // broader sanitize to keep Windows happy
+        n = Pattern.compile("[\\\\/:*?\"<>|]").matcher(n).replaceAll("_");
         return n;
     }
 
+    // --- add this helper ---
+    @SuppressWarnings("unchecked")
+    private Map<String, String> evaluateSelectorProbeSafely(Page page, String script, Map<String, Object> args) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                Object raw = page.evaluate(script, args);
+                return (Map<String, String>) raw; // may be null
+            } catch (PlaywrightException ex) {
+                String msg = ex.getMessage();
+                boolean ctxDestroyed = msg != null && msg.toLowerCase().contains("execution context was destroyed");
+                if (!ctxDestroyed || attempt == 1) {
+                    // Not a navigation race OR already retried -> give up
+                    return null;
+                }
+                // We likely hit a navigation; wait briefly for DOM to be ready, then retry once
+                try { page.waitForLoadState(com.microsoft.playwright.options.LoadState.DOMCONTENTLOADED,
+                        new Page.WaitForLoadStateOptions().setTimeout(3000)); } catch (Exception ignore) {}
+            } catch (Exception e) {
+                return null;
+            }
+        }
+        return null;
+    }
 
 }

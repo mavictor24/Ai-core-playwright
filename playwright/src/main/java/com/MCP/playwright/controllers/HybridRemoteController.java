@@ -22,6 +22,8 @@ public class HybridRemoteController {
         this.svc = svc;
     }
 
+    // ----- Sessions & basics -----
+
     @PostMapping(value = "/sessions", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
     public HybridSessionService.StartResult start(@RequestBody CreateSessionRequest req) {
         return svc.createAndOpen(req);
@@ -48,7 +50,7 @@ public class HybridRemoteController {
         return svc.history(sessionId);
     }
 
-    // ------ NEW: envelope/download/save ------
+    // ----- Envelope / Save / Download -----
 
     @GetMapping(value = "/sessions/{sessionId}/steps/envelope", produces = MediaType.APPLICATION_JSON_VALUE)
     public HybridSessionService.HybridStepsEnvelope envelope(@PathVariable String sessionId) {
@@ -80,7 +82,7 @@ public class HybridRemoteController {
         svc.destroy(sessionId);
     }
 
-    // --------- Replay ---------
+    // ----- Batch Replay (existing) -----
 
     @PostMapping(value = "/sessions/{sessionId}/replay", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
     public HybridSessionService.ReplayReport replayJson(@PathVariable String sessionId,
@@ -110,6 +112,42 @@ public class HybridRemoteController {
                                                         @RequestParam(name = "delayMs", required = false) Integer delayMs,
                                                         @RequestParam(name = "stopOnError", defaultValue = "true") boolean stopOnError) {
         return svc.replayFromPath(sessionId, path, from, to, delayMs, stopOnError);
+    }
+
+    // ----- Step-by-step Replay (NEW) -----
+
+    /** Load JSON envelope (raw body) for step-by-step, pointer = -1. */
+    @PostMapping(value = "/sessions/{sessionId}/replay/load", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+    public HybridSessionService.StepByStepState loadReplay(@PathVariable String sessionId,
+                                                           @RequestBody HybridSessionService.HybridStepsEnvelope env) {
+        return svc.loadReplay(sessionId, env);
+    }
+
+    /** Load from uploaded file for step-by-step. */
+    @PostMapping(value = "/sessions/{sessionId}/replay/loadFile", consumes = MediaType.MULTIPART_FORM_DATA_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+    public HybridSessionService.StepByStepState loadReplayFile(@PathVariable String sessionId,
+                                                               @RequestPart("file") MultipartFile file) throws Exception {
+        var env = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules()
+                .readValue(file.getInputStream(), HybridSessionService.HybridStepsEnvelope.class);
+        return svc.loadReplay(sessionId, env);
+    }
+
+    /** Reset pointer to -1 (before first step). */
+    @PostMapping(value = "/sessions/{sessionId}/replay/reset", produces = MediaType.APPLICATION_JSON_VALUE)
+    public HybridSessionService.StepByStepState resetReplay(@PathVariable String sessionId) {
+        return svc.resetReplay(sessionId);
+    }
+
+    /** Status (index, total, startUrl). */
+    @GetMapping(value = "/sessions/{sessionId}/replay/status", produces = MediaType.APPLICATION_JSON_VALUE)
+    public HybridSessionService.StepByStepState replayStatus(@PathVariable String sessionId) {
+        return svc.replayStatus(sessionId);
+    }
+
+    /** Execute next step; returns new index and screenshot. */
+    @PostMapping(value = "/sessions/{sessionId}/replay/next", produces = MediaType.APPLICATION_JSON_VALUE)
+    public HybridSessionService.StepByStepResult replayNext(@PathVariable String sessionId) {
+        return svc.replayNext(sessionId);
     }
 
     private static String urlEncode(String s) {
