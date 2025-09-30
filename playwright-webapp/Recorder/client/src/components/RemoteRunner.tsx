@@ -8,86 +8,15 @@ import {
   Sync as SyncIcon,
   CropFree as CropIcon, 
 } from "@mui/icons-material";
-import { CircularProgress, TextField, FormControlLabel, Checkbox, styled, Button } from "@mui/material";
+import { CircularProgress, TextField, FormControlLabel, Checkbox, Button } from "@mui/material";
 import { IconButton } from "@mui/material";
 import { Check, Close } from "@mui/icons-material";
 import Draggable from "react-draggable";
 import ReactCrop, { type Crop } from 'react-image-crop';
 import 'react-image-crop/dist/ReactCrop.css';
-
-type ScreenshotResponse = {
-  base64Png: string;
-  width: number;
-  height: number;
-  deviceScaleFactor: number;
-};
-
-type Coords = { x: number; y: number };
-type Viewport = { width: number; height: number; deviceScaleFactor: number };
-
-type Step =
-  | { type: "NAVIGATE"; url: string; waitUntil?: "networkidle" | "domcontentloaded"; viewport: Viewport; waitAfterMs?: number; timestamp: number }
-  | { type: "CLICK"; coords: Coords; viewport: Viewport; waitAfterMs?: number; timestamp: number }
-  | {
-    type: "TYPE";
-    coords: Coords;
-    text: string;
-    pressEnter?: boolean;
-    viewport: Viewport;
-    waitAfterMs?: number;
-    timestamp: number;
-    label?: string;
-    isPassword?: boolean;   
-    storeValue?: boolean;
-    }
-  | { type: "SCROLL"; coords: Coords; deltaY?: number; viewport: Viewport; waitAfterMs?: number; timestamp: number }
-  | { type: "WAIT"; waitAfterMs: number; viewport: Viewport; timestamp: number };
-
-type VariableRecord = { label: string; text: string; isPassword?: boolean };
-type RemoteRunnerProps = {
-  sessionId: string; 
-  metadata: Record<string, string>; 
-  insightId: string;
-}
-type CropArea = {
-  startX: number;
-  startY: number;
-  endX: number;
-  endY: number;
-};
-
-type ElementMetrics = {
-  offsetWidth: number;
-  offsetHeight: number;
-  clientWidth: number;
-  clientHeight: number;
-  scrollWidth: number;
-  scrollHeight: number;
-};
-
-type CSSMap = Record<string, string>;
-
-type ProbeRect = { x: number; y: number; width: number; height: number };
-
-type Probe = {
-  tag: string | null;
-  type: string | null;
-  role: string | null;
-  selector: string | null;
-  placeholder: string | null;
-  labelText: string | null;
-  value: string | null;
-  href: string | null;
-  contentEditable: boolean;
-  rect: ProbeRect;
-
-  metrics?: ElementMetrics | null;
-  styles?: CSSMap | null;             
-  placeholderStyle?: CSSMap | null;   
-  attrs?: Record<string, string> | null;
-  isTextControl?: boolean;
-};
-
+import './RemoteRunner.css';
+import { StyledButton, StyledPrimaryButton, StyledDangerButton } from './StyledButtons';
+import { type Mode, type Coords, type CropArea, type Probe, type ProbeRect, type RemoteRunnerProps, type ScreenshotResponse, type VariableRecord, type Viewport, type Step } from "../types";
 export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps)  {
 
   const [loading, setLoading] = useState(false);
@@ -112,6 +41,7 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
  // const { actions } = useInsight();
  const [visionPopup, setVisionPopup] = useState<{x: number; y: number; query: string; response: string | null; } | null>(null);
  const [currentCropArea, setCurrentCropArea] = useState<CropArea | null>(null);
+ const [mode, setMode] = useState<Mode>("click");
 
   const viewport: Viewport = {
     width: shot?.width ?? 1280,
@@ -150,9 +80,6 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
 
     return { x: Math.round(x), y: Math.round(y) };
   }
-
-  type Mode = "click" | "scroll" | "confirm" | "crop";
-  const [mode, setMode] = useState<Mode>("click");
 
   async function probeAt(pendingCoords: Coords | null) {
     if (!sessionId) return ;
@@ -248,10 +175,9 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
           ) : (
             <input {...commonProps} type={probe.type ?? "text"} />
           )}
-  
-           <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8 }}>
+           <div className="input-controls-container">
             <input
-              style={{ flex: 1, padding: 6, border: "1px solid #eee", borderRadius: 6 }}
+              className="input-label-field"
               placeholder="Optional label (e.g., username)"
               defaultValue={ol.draftLabel ?? probe.labelText ?? ""}
               onChange={(e) => (ol.draftLabel = e.target.value)}
@@ -281,14 +207,14 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
             <IconButton
               size="small"
               onClick={() =>
-                onSubmit(ol.draftValue ?? probe.value ?? "", ol.draftLabel ?? probe.labelText ?? null)
+                handleOverlaySubmit(ol.draftValue ?? probe.value ?? "", ol.draftLabel ?? probe.labelText ?? null)
               }
               color="success"
             >
               <Check fontSize="small" />
             </IconButton>
 
-            <IconButton size="small" onClick={onCancel} color="error">
+            <IconButton size="small" onClick={handleOverlayCancel} color="error">
               <Close fontSize="small" />
             </IconButton>
           </div>
@@ -311,16 +237,17 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
         boxShadow: "0 6px 16px rgba(0,0,0,0.2)"
       }}>
         <div style={{ marginBottom: 6 }}>Click this?</div>
-        <div style={{ display: "flex", gap: 8, justifyContent: "center" }}>
-          <button onClick={() => onSubmit(undefined, ol.draftLabel ?? null)}>✔ Yes</button>
-          <button onClick={onCancel}>✖ No</button>
+        <div className="title-overlay">
+          <button onClick={() => handleOverlaySubmit(undefined, ol.draftLabel ?? null)}>✔ Yes</button>
+          <button onClick={handleOverlayCancel}>✖ No</button>
         </div>
         <input
-          style={{ marginTop: 6, width: "100%", padding: 6, border: "1px solid #eee", borderRadius: 6 }}
+          className="input-overlay"
           placeholder="Optional label"
           defaultValue={ol.draftLabel ?? ""}
           onChange={(e) => (ol.draftLabel = e.target.value)}
         />
+
       </div>
     );
   }
@@ -483,7 +410,7 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
     let metadataVariables = Object.entries(currentData)
     .filter(([k]) => k === "title" || k === "description")
     .map(([k, v]) => `{ "${k}": "${v}" }`)
-    .join(", ");
+    .join(",");
 
     if (metadataVariables) {
       const patchPixel = `PatchFileMeta(name="${scriptName}", paramValues=[${metadataVariables}])`;
@@ -559,36 +486,93 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
     await sendStep(step); // server will wait + return a fresh screenshot
   }
 
-   
-  // async function handleLLMAnalysis(engineId: string | null) {
-  //   if (!visionPopup || !visionPopup.query.trim() || !currentCropArea) return;
-  //   
-    
-  //   try {
-  //     const pixel = `ImageContext(
-  //       sessionId="${sessionId}",
-  //       engine="${engineId ? engineId : '029a1323-db79-415c-be3e-3945438b0808'}", 
-  //       paramValues=[{
-  //         "startX": ${cropArea.startX}, 
-  //         "startY": ${cropArea.startY}, 
-  //         "endX": ${cropArea.endX}, 
-  //         "endY": ${cropArea.endY},
-  //         "userPrompt": "${userPrompt}"
-  //       }]
-  //     )`;
-      
-  //     const res = await runPixel(pixel, insightId);
-  //     const output = res.pixelReturn[0].output as { response: string };
-      
-  //    
-        //setVisionPopup({ ...visionPopup, response: resp });
+  const waitAndShotWrapper = () => {
+    waitAndShot();
+  };
 
-      
-  //   } catch (err) {
-  //     console.error("LLM Vision error:", err);
-  //   }
-  // }
-  
+  const fetchScreenshotWrapper = () => {
+    fetchScreenshot();
+  };
+
+  const handleToolbarButtonClick = async (m: string) => {
+    if (m === "scroll-up") {
+      if (!shot) return;
+      await sendStep({
+        type: "SCROLL",
+        coords: { x: 0, y: 0 },
+        deltaY: -400,
+        viewport,
+        waitAfterMs: 300,
+        timestamp: Date.now(),
+      });
+    } else if (m === "scroll-down") {
+      if (!shot) return;
+      await sendStep({
+        type: "SCROLL",
+        coords: { x: 0, y: 0 },
+        deltaY: 400,
+        viewport,
+        waitAfterMs: 300,
+        timestamp: Date.now(),
+      });
+    } else if (m == "delay") {
+      await waitAndShotWrapper();
+    } else if (m == "fetch-screenshot") {
+      await fetchScreenshotWrapper();
+    } else if (m === "cancel") {
+      setMode("click");
+    } else if (m == "crop") {
+      setMode("crop");
+    } else {
+      setMode(m as Mode);
+    }
+  };
+
+  const handleOverlaySubmit = async (value: string | undefined, label: string | null | undefined) => {
+    const { probe } = overlay!;
+    const draftStoreValue = (overlay as any).draftStoreValue ?? true;
+    const coords = {
+      x: Math.round(probe.rect.x + probe.rect.width / 2),
+      y: Math.round(probe.rect.y + probe.rect.height / 2)
+    };
+
+    if (overlay!.kind === "input") {
+      await sendStep({
+        type: "TYPE",
+        coords,
+        text: value ?? "" ,
+        label: label ?? null,
+        pressEnter: false,
+        isPassword: probe.type === "password",
+        storeValue: probe.type == "password" || probe.type == "email" ? false : draftStoreValue,   
+        viewport,
+        waitAfterMs: 300,
+        timestamp: Date.now()
+      } as Step);
+    } else {
+      await sendStep({
+        type: "CLICK",
+        coords,
+        viewport,
+        waitAfterMs: 300,
+        timestamp: Date.now()
+      } as Step);
+    }
+    setOverlay(null);
+  };
+
+  const handleOverlayCancel = () => {
+    setOverlay(null);
+  };
+
+  const handleImageLoad = () => {
+    setLoading(false);
+  };
+
+  const handleVisionPopupChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    setVisionPopup({ ...visionPopup!, query: e.target.value });
+  };
+
   async function handleLLMAnalysis() {
     if (!visionPopup || !visionPopup.query.trim() || !currentCropArea) return;
   
@@ -660,47 +644,10 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
     return result.pixelReturn[0].output.response || "No response received";
   }
 
-
-  const StyledButton = styled(Button)(({ theme }) => ({
-    color: theme.palette.text.primary,
-    border: `0px solid ${theme.palette.divider}`,
-  }));
-  
-  const StyledPrimaryButton = styled(Button)(({ theme }) => ({
-    color: theme.palette.common.white,
-    backgroundColor: theme.palette.primary.main,
-    '&:hover': {
-      backgroundColor: theme.palette.primary.dark,
-    },
-    borderRadius: "8px"
-  }));
-  
-  const StyledDangerButton = styled(Button)(({ theme }) => ({
-    color: theme.palette.common.white,
-    backgroundColor: theme.palette.error.main,
-    '&:hover': {
-      backgroundColor: theme.palette.error.dark,
-    },
-    borderRadius: "8px"
-  }));
-
   return (
-    <div style={{ padding: 16 }}>
+    <div className="remote-runner-container">
       <div
-        style={{
-          position: "fixed",
-          top: "20%",
-          left: "20px",
-          zIndex: 1000,
-          display: "flex",
-          flexDirection: "column",
-          gap: 8,
-          padding: 8,
-          borderRadius: 12,
-          background: "#fff",
-          boxShadow: "0 2px 8px rgba(0,0,0,0.15)",
-          alignItems: "center",
-        }}
+        className="toolbar"
       >
         {([
           { m: "click", icon: <MouseIcon />, label: "Click" },
@@ -716,56 +663,10 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
           return (
             <button
               key={m}
-              onClick={async () => {
-                if (m === "scroll-up") {
-                  if (!shot) return;
-                  await sendStep({
-                    type: "SCROLL",
-                    coords: { x: 0, y: 0 },
-                    deltaY: -400,
-                    viewport,
-                    waitAfterMs: 300,
-                    timestamp: Date.now(),
-                  });
-                } else if (m === "scroll-down") {
-                  if (!shot) return;
-                  await sendStep({
-                    type: "SCROLL",
-                    coords: { x: 0, y: 0 },
-                    deltaY: 400,
-                    viewport,
-                    waitAfterMs: 300,
-                    timestamp: Date.now(),
-                  });
-                } else if (m == "delay") {
-                  await waitAndShot();
-                } else if (m == "fetch-screenshot") {
-                  await fetchScreenshot();
-                } else if (m === "cancel") {
-                  setMode("click");
-                } else if (m == "crop") {
-                  setMode("crop");
-                } else {
-                  setMode(m as Mode);
-                }
-              }}
+              onClick={async () => await handleToolbarButtonClick(m)}
               title={label}
               aria-pressed={active}
-              style={{
-                width: "40px",
-                height: "40px",
-                borderRadius: "50%",
-                border: active ? "2px solid #666" : "1px solid #bbb",
-                background: active ? "#e0e0e0" : "#fafafa",
-                cursor: "pointer",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                transition: "all 0.2s ease",
-                color: active ? "#444" : "#888",
-                fontSize: "18px",
-                padding: 0,
-              }}
+              className={`toolbar-button ${active ? 'active' : ''}`}
               onMouseEnter={(e) => {
                 (e.currentTarget as HTMLButtonElement).style.borderRadius = "12px";
               }}
@@ -781,11 +682,11 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
 
 
       <h2>Playwright Recorder App</h2>
-      <div style={{ display: "flex", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>
+      <div className="url-input-container">
         <input
           value={url}
           onChange={(e) => setUrl(e.target.value)}
-          style={{ width: 420 }}
+          className="url-input"
           placeholder="Enter URL"
         />
         <button onClick={() => sendStep({ type: "NAVIGATE", url: url, waitAfterMs: 100, viewport, timestamp: Date.now() })}>Open</button>
@@ -793,41 +694,20 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
           Save
         </button>
         <span>Steps: {steps.length}</span>
-        {mode === "crop" && <span style={{ color: "#ff0000", fontWeight: "bold" }}>
+        {mode === "crop" && <span className="crop-mode-indicator">
           Drag to select crop area
         </span>}
       </div>
       {!shot && loading && (
-        <div
-        style={{
-          width: "100%",
-          height: "500px",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          background: "#f5f6fa",
-          padding: "16px",
-          boxSizing: "border-box",
-          marginBottom: "12px",
-          borderRadius: "8px",
-        }}
-        >{loading && <CircularProgress />}
+        <div className="screenshot-placeholder">
+          {loading && <CircularProgress />}
         </div>
       )}
 
       {shot && (
         <>
-          <div
-            style={{
-              width: shot.width ? `${shot.width}px` : "75vw", // match screenshot width
-              background: "#f5f6fa",
-              padding: "16px",
-              boxSizing: "border-box",
-              marginBottom: "12px",
-              borderRadius: "8px",
-            }}
-          >
-            <div style={{ marginBottom: "12px" }}>
+          <div className={`screenshot-container ${!shot.width ? 'full-width' : ''}`}>
+            <div className="form-field">
               <TextField
                 label="Title"
                 value={title}
@@ -837,7 +717,7 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
               />
             </div>
 
-            <div style={{ marginBottom: "12px" }}>
+            <div className="form-field">
               <TextField
                 label="Description"
                 value={description}
@@ -849,7 +729,7 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
             </div>
           </div>
 
-          <div style={{ position: "relative", display: "inline-block" }}>
+          <div className="screenshot-wrapper">
             {mode === "crop" ? (
               <ReactCrop
                 crop={crop}
@@ -873,11 +753,8 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
                   ref={imgRef}
                   src={`data:image/png;base64,${shot.base64Png}`}
                   alt="remote"
-                  style={{
-                    border: "1px solid #ccc",
-                    maxWidth: "100%",
-                  }}
-                  onLoad={() => setLoading(false)}
+                  className="screenshot-image"
+                  onLoad={handleImageLoad}
                 />
               </ReactCrop>
             ) : (
@@ -886,15 +763,8 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
                 onClick={handleClick}
                 src={`data:image/png;base64,${shot.base64Png}`}
                 alt="remote"
-                style={{
-                  border: "1px solid #ccc",
-                  maxWidth: "100%",
-                  cursor:
-                    mode === "scroll"
-                      ? "ns-resize"
-                      : "pointer",
-                }}
-                onLoad={() => setLoading(false)}
+                className={`screenshot-image ${mode === "scroll" ? 'scroll-mode' : ''}`}
+                onLoad={handleImageLoad}
               />
             )}
 
@@ -907,56 +777,16 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
                   ol={overlay}
                   shot={shot}
                    imgRef={imgRef}
-                  onCancel={() => setOverlay(null)}
-                  onSubmit={async (value, label) => {
-                    const { probe } = overlay!;
-                    const draftStoreValue = (overlay as any).draftStoreValue ?? true;
-                    const coords = {
-                      x: Math.round(probe.rect.x + probe.rect.width / 2),
-                      y: Math.round(probe.rect.y + probe.rect.height / 2)
-                    };
-
-                    if (overlay!.kind === "input") {
-                      await sendStep({
-                        type: "TYPE",
-                        coords,
-                        text: value ?? "" ,
-                        label: label ?? null,
-                        pressEnter: false,
-                        isPassword: probe.type === "password",
-                        storeValue: probe.type == "password" || probe.type == "email" ? false : draftStoreValue,   
-                        viewport,
-                        waitAfterMs: 300,
-                        timestamp: Date.now()
-                      } as Step);
-                    } else {
-                      await sendStep({
-                        type: "CLICK",
-                        coords,
-                        viewport,
-                        waitAfterMs: 300,
-                        timestamp: Date.now()
-                      } as Step);
-                    }
-                    setOverlay(null);
-                  }}
+                  onCancel={handleOverlayCancel}
+                  onSubmit={handleOverlaySubmit}
                 />
+
               </>
             )}
 
             {loading && (
               <div
-                style={{
-                  position: "absolute",
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  background: "rgba(0,0,0,0.3)",
-                }}
+                className="loading-overlay"
               >
                 <CircularProgress color="inherit" />
               </div>
@@ -967,20 +797,7 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
                 position: "absolute",
                 top: visionPopup.y,
                 left: visionPopup.x,
-                transform: "translate(-50%, -100%)",
-                background: "white",
-                border: "1px solid #ccc",
-                borderRadius: "8px",
-                padding: "12px",
-                zIndex: 2000,
-                width: "320px",
-                maxHeight: "400px",
-                boxShadow: "0 2px 8px rgba(0,0,0,0.2)",
-                display: "flex",
-                flexDirection: "column",
-                gap: "12px",
-                cursor: "move",
-              }}>
+              }} className="vision-popup">
                 {!visionPopup.response ? (
                   <>
                     <TextField
@@ -988,9 +805,7 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
                       size="small"
                       fullWidth
                       value={visionPopup.query}
-                      onChange={(e) =>
-                        setVisionPopup({ ...visionPopup, query: e.target.value })
-                      }
+                      onChange={handleVisionPopupChange}
                     />
                     <StyledPrimaryButton
                       onClick={handleLLMAnalysis}
@@ -1001,19 +816,10 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
                   </>
                 ) : (
                   <>
-                    <div style={{
-                      fontSize: "16px",
-                      background: "#f8f9fa",
-                      padding: "12px",
-                      borderRadius: "4px",
-                      color: "#333",
-                      maxHeight: "250px",
-                      overflowY: "auto",
-                      whiteSpace: "pre-wrap"
-                    }}>
+                    <div className="vision-response">
                       {visionPopup.response}
                     </div>
-                    <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
+                    <div className="vision-popup-buttons">
                       <StyledButton onClick={() => {
                         setVisionPopup(null);
                         setCurrentCropArea(null);
@@ -1046,26 +852,25 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
       )}
 
       {showData && (
-        <div style={{ marginTop: 12, padding: 12, border: "1px solid #ccc", borderRadius: 8 }}>
+        <div className="variables-editor">
           <h4>Edit Replay Variables </h4>
 
           {editedData.length === 0 ? (
             <div>No variables found.</div>
           ) : (
-            <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <table className="variables-table">
               <thead>
                 <tr>
-                  <th style={{ borderBottom: "1px solid #ddd", textAlign: "left", padding: 4 }}>Label</th>
-                  <th style={{ borderBottom: "1px solid #ddd", textAlign: "left", padding: 4 }}>Value</th>
+                  <th>Label</th>
+                  <th>Value</th>
                 </tr>
               </thead>
               <tbody>
                 {editedData.map((obj) => (
                   <tr key={obj.label}>
-                    <td style={{ borderBottom: "1px solid #eee", padding: 4 }}>{obj.label}</td>
-                    <td style={{ borderBottom: "1px solid #eee", padding: 4 }}>
+                    <td>{obj.label}</td>
+                    <td>
                       <input
-                        style={{ width: "100%" }}
                         type={obj.isPassword ? "password" : "text"} 
                         value={obj.text}
                         onChange={(e) => {
@@ -1085,7 +890,7 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
             </table>
           )}
 
-          <div style={{ marginTop: 10, display: "flex", gap: 8 }}>
+          <div className="editor-buttons">
             <button
               onClick={async () => {
                 await updatePlaywrightScript(updatedData);
@@ -1094,7 +899,6 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
             >
               Execute 
             </button>
-
             <button onClick={() => setShowData(false)}>Cancel</button>
           </div>
         </div>
@@ -1103,5 +907,4 @@ export default function RemoteRunner({ sessionId, insightId }: RemoteRunnerProps
     </div>
   );
 }
-
 
