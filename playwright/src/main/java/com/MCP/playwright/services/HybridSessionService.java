@@ -1,5 +1,6 @@
 package com.MCP.playwright.services;
-import com.MCP.playwright.dtos.*;
+
+import com.MCP.playwright.dtos.CreateSessionRequest;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.*;
@@ -11,10 +12,10 @@ import org.springframework.stereotype.Service;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Objects;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.Map;
-import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.*;
 import java.util.regex.Pattern;
@@ -71,7 +72,7 @@ public class HybridSessionService {
             } catch (PlaywrightException ignored) {
                 // may still be loading — client can get a fresh screenshot
             }
-            // Record the starting NAVIGATE step as step #0 (so the file can navigate automatically later)
+            // Record the starting NAVIGATE step as step #0
             HybridStep nav = new HybridStep(
                     StepType.NAVIGATE,
                     req.url(),
@@ -87,30 +88,25 @@ public class HybridSessionService {
             s.history.add(nav);
             s.startUrl = req.url();
         }
-        ScreenshotResponse shot = screenshot(id, true); // immediate capture
+        ScreenshotResponse shot = captureScreenshot(s); // immediate capture
         return new StartResult(id, shot);
     }
 
     // fresh=true -> do not wait; snapshot whatever is visible right now
     public ScreenshotResponse screenshot(String sessionId, boolean fresh) {
-        Session s = get(sessionId);
+        Session s = require(sessionId);
         s.lastUsed = System.currentTimeMillis();
-        Page page = s.page;
         if (!fresh) {
-            try { page.waitForLoadState(LoadState.LOAD, new Page.WaitForLoadStateOptions().setTimeout(3_000)); } catch (Exception ignore) {}
+            try { s.page.waitForLoadState(LoadState.LOAD, new Page.WaitForLoadStateOptions().setTimeout(3_000)); } catch (Exception ignore) {}
         }
-        byte[] png = page.screenshot(new Page.ScreenshotOptions().setFullPage(false));
-        String b64 = Base64.getEncoder().encodeToString(png);
-        return new ScreenshotResponse(b64, s.viewportWidth, s.viewportHeight, s.deviceScaleFactor);
+        return captureScreenshot(s);
     }
 
     // Compute element identity at CSS coords (x,y)
     public ElementProbeResponse probeElementAt(String sessionId, int x, int y) {
-        Session s = get(sessionId);
+        Session s = require(sessionId);
         s.lastUsed = System.currentTimeMillis();
-        Page page = s.page;
 
-        // Single-arg evaluate; includes contentEditable
         String script =
                 "({x,y})=>{"
                         + "const el=document.elementFromPoint(x,y);"
@@ -169,7 +165,6 @@ public class HybridSessionService {
                         + "}";
 
         Object raw = s.page.evaluate(script, java.util.Map.of("x", x, "y", y));
-
         if (raw == null) {
             return new ElementProbeResponse(
                     null, null, null, null, null, null, null, null,
@@ -183,7 +178,7 @@ public class HybridSessionService {
 
         Map<String,Object> m = om.convertValue(raw, new TypeReference<>() {});
         boolean contentEditable = Boolean.TRUE.equals(m.get("contentEditable"));
-        boolean isTextControl = Boolean.TRUE.equals(m.get("isTextControl"));
+        boolean isTextControl   = Boolean.TRUE.equals(m.get("isTextControl"));
 
         @SuppressWarnings("unchecked")
         Map<String,String> styles = (Map<String,String>) m.get("styles");
@@ -230,13 +225,13 @@ public class HybridSessionService {
     }
 
     public ScreenshotResponse executeStep(String sessionId, HybridStep step) {
-        Session s = get(sessionId);
+        Session s = require(sessionId);
         try {
             return s.single.submit(() -> {
                 applyStep(s, step);
                 s.history.add(step);
                 s.lastUsed = System.currentTimeMillis();
-                return screenshot(sessionId, false);
+                return captureScreenshot(s);
             }).get(45, TimeUnit.SECONDS);
         } catch (Exception e) {
             throw new RuntimeException(e);
@@ -244,13 +239,13 @@ public class HybridSessionService {
     }
 
     public java.util.List<HybridStep> history(String sessionId) {
-        return get(sessionId).history;
+        return require(sessionId).history;
     }
 
     // ------ Envelope & save/download ------
 
     public HybridStepsEnvelope getEnvelope(String sessionId) {
-        Session s = get(sessionId);
+        Session s = require(sessionId);
         return new HybridStepsEnvelope("hybrid-v1", s.startUrl, java.util.List.copyOf(s.history));
     }
 
@@ -283,12 +278,12 @@ public class HybridSessionService {
         }
     }
 
-    // ---------- Batch Replay (existing) ----------
+    // ---------- Batch Replay ----------
 
     public ReplayReport replay(String sessionId, HybridStepsEnvelope env,
                                Integer from, Integer to, Integer delayMs, boolean stopOnError) {
         if (env == null || env.steps() == null) throw new IllegalArgumentException("Empty steps envelope");
-        Session s = get(sessionId);
+        Session s = require(sessionId);
         int total = env.steps().size();
         int start = (from == null) ? 0 : Math.max(0, from);
         int end   = (to == null || to < 0) ? (total - 1) : Math.min(total - 1, to);
@@ -312,7 +307,7 @@ public class HybridSessionService {
                         if (stopOnError) break;
                     }
                 }
-                ScreenshotResponse finalShot = screenshot(sessionId, false);
+                ScreenshotResponse finalShot = captureScreenshot(s);
                 return new ReplayReport(total, executed, start, end, failedAt, errMsg, finalShot);
             }).get(10, TimeUnit.MINUTES);
         } catch (Exception e) {
@@ -339,18 +334,15 @@ public class HybridSessionService {
         }
     }
 
-    // ---------- Step-by-step Replay (NEW) ----------
+    // ---------- Step-by-step Replay with diagnostics ----------
 
     /** Load an envelope for step-by-step; pointer starts at -1 (before first step). */
     public StepByStepState loadReplay(String sessionId, HybridStepsEnvelope env) {
-        Session s = get(sessionId);
+        Session s = require(sessionId);
         s.replay = new ReplayCursor(env, -1);
-        // If no explicit startUrl in envelope, try to pick it from the first NAVIGATE step (if any)
         if ((env.startUrl() == null || env.startUrl().isBlank()) && env.steps() != null && !env.steps().isEmpty()) {
             HybridStep first = env.steps().get(0);
-            if (first.type() == StepType.NAVIGATE && first.url() != null) {
-                s.replay.startUrl = first.url();
-            }
+            if (first.type() == StepType.NAVIGATE && first.url() != null) s.replay.startUrl = first.url();
         } else {
             s.replay.startUrl = env.startUrl();
         }
@@ -359,7 +351,7 @@ public class HybridSessionService {
 
     /** Reset pointer to -1 (before first step). */
     public StepByStepState resetReplay(String sessionId) {
-        Session s = get(sessionId);
+        Session s = require(sessionId);
         if (s.replay == null) throw new IllegalStateException("No replay loaded.");
         s.replay.index = -1;
         return new StepByStepState(s.replay.index, s.replay.total(), s.replay.startUrl);
@@ -367,40 +359,80 @@ public class HybridSessionService {
 
     /** Current pointer & metadata. */
     public StepByStepState replayStatus(String sessionId) {
-        Session s = get(sessionId);
+        Session s = require(sessionId);
         if (s.replay == null) throw new IllegalStateException("No replay loaded.");
         return new StepByStepState(s.replay.index, s.replay.total(), s.replay.startUrl);
     }
 
-    /** Execute the next step (index + 1); returns the new index and a screenshot. */
+    /** Execute the next step (index + 1); returns the new index, screenshot, and failure diagnostics if any. */
     public StepByStepResult replayNext(String sessionId) {
-        Session s = get(sessionId);
+        Session s = require(sessionId);
         if (s.replay == null) throw new IllegalStateException("No replay loaded.");
         HybridStepsEnvelope env = s.replay.env;
         int next = s.replay.index + 1;
+
         if (env.steps() == null || next >= env.steps().size()) {
-            return new StepByStepResult(s.replay.index, env.steps() != null ? env.steps().size() : 0, true, null, "EOF", screenshot(sessionId, false));
+            return new StepByStepResult(
+                    s.replay.index,
+                    env.steps() != null ? env.steps().size() : 0,
+                    true,
+                    null,
+                    "EOF",
+                    captureScreenshot(s),
+                    null, null, null, null, null, null, null, null
+            );
         }
 
         HybridStep step = env.steps().get(next);
-        String err = null;
+
+        String error = null;
+        StepFailureReason reason = null;
+        String callLog = null;
+        String exceptionType = null;
+        Long timeoutMs = null;
+
         try {
             applyStep(s, step);
-            s.replay.index = next;
-        } catch (Exception ex) {
-            err = ex.getMessage();
-            // do not advance pointer on failure
+            s.replay.index = next; // advance only on success
+        } catch (Throwable t) {
+            error = humanize(step, (reason = classifyReason(t)), t);
+            callLog = extractPlaywrightCallLog(t);
+            exceptionType = t.getClass().getSimpleName();
+            timeoutMs = extractTimeoutMs(t);
+            // pointer NOT advanced
         }
-        ScreenshotResponse shot = screenshot(sessionId, false);
-        return new StepByStepResult(s.replay.index, env.steps().size(), false, (err == null), err, shot);
+
+        ScreenshotResponse shot = captureScreenshot(s);
+        return new StepByStepResult(
+                s.replay.index,
+                env.steps().size(),
+                false,
+                (error == null),
+                error,
+                shot,
+                reason,
+                safeUrl(s.page),
+                step.selector() != null ? step.selector().value() : null,
+                step.coords() != null ? step.coords().x() : null,
+                step.coords() != null ? step.coords().y() : null,
+                callLog,
+                exceptionType,
+                timeoutMs
+        );
     }
 
     // ---------- Internals ----------
 
-    private Session get(String sessionId) {
+    private Session require(String sessionId) {
         Session s = sessions.get(sessionId);
         if (s == null) throw new IllegalArgumentException("No session: " + sessionId);
         return s;
+    }
+
+    private ScreenshotResponse captureScreenshot(Session s) {
+        byte[] png = s.page.screenshot(new Page.ScreenshotOptions().setFullPage(false));
+        String b64 = Base64.getEncoder().encodeToString(png);
+        return new ScreenshotResponse(b64, s.viewportWidth, s.viewportHeight, s.deviceScaleFactor);
     }
 
     private void applyStep(Session s, HybridStep step) {
@@ -414,8 +446,34 @@ public class HybridSessionService {
                 else if (Objects.equals(step.waitUntil(), "load")) opts.setWaitUntil(WaitUntilState.LOAD);
                 page.navigate(step.url(), opts);
             }
-            case CLICK -> clickWithFallback(page, step);
-            case TYPE  -> typeWithFallback(page, step);
+            case CLICK -> {
+                if (step.selector() != null) {
+                    Locator loc = resolveLocator(page, step.selector());
+                    if (loc == null) {
+                        // No selector match – don’t drop to coords; surface as SELECTOR_NOT_FOUND
+                        throw new PlaywrightException("SELECTOR_NOT_FOUND: " + step.selector().value());
+                    }
+                    // otherwise proceed with the clickable path above
+                }
+                boolean ok = clickWithFallback(page, step);
+                if (!ok) {
+                    throw new PlaywrightException("NO_EFFECT: click had no actionable target (selector not found & no hit at coords).");
+                }
+            }
+            case TYPE -> {
+                if (step.selector() != null) {
+                    Locator loc = resolveLocator(page, step.selector());
+                    if (loc == null) {
+                        // No selector match – don’t drop to coords; surface as SELECTOR_NOT_FOUND
+                        throw new PlaywrightException("SELECTOR_NOT_FOUND: " + step.selector().value());
+                    }
+                    // otherwise proceed with the clickable path above
+                }
+                boolean ok = typeWithFallback(page, step);
+                if (!ok) {
+                    throw new PlaywrightException("NO_EFFECT: type had no focusable text control (selector not found & no focused input/textarea/contentEditable).");
+                }
+            }
             case SCROLL -> {
                 int dy = (step.deltaY() != null) ? step.deltaY() : 400;
                 page.mouse().wheel(0, dy);
@@ -430,6 +488,7 @@ public class HybridSessionService {
             try { Thread.sleep(step.waitAfterMs()); } catch (InterruptedException ignored) {}
         }
     }
+
 
     // ---- Robust locator pipeline (fast preflight + heal + coords fallback) ----
 
@@ -496,6 +555,23 @@ public class HybridSessionService {
         return resolveLocator(page, new Selector(sel.get("strategy"), sel.get("value")));
     }
 
+    @SuppressWarnings("unchecked")
+    private Map<String, String> evaluateSelectorProbeSafely(Page page, String script, Map<String, Object> args) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                Object raw = page.evaluate(script, args);
+                return (Map<String, String>) raw; // may be null
+            } catch (PlaywrightException ex) {
+                String msg = ex.getMessage();
+                boolean ctxDestroyed = msg != null && msg.toLowerCase().contains("execution context was destroyed");
+                if (!ctxDestroyed || attempt == 1) return null;
+                try { page.waitForLoadState(LoadState.DOMCONTENTLOADED, new Page.WaitForLoadStateOptions().setTimeout(3000)); } catch (Exception ignore) {}
+            } catch (Exception e) {
+                return null;
+            }
+        }
+        return null;
+    }
 
     private boolean tryClickFast(Locator loc) {
         if (loc == null) return false;
@@ -517,45 +593,199 @@ public class HybridSessionService {
         } catch (Exception ignore) { return false; }
     }
 
-    private void clickWithFallback(Page page, HybridStep step) {
-        String before = page.url();
-        boolean ok = tryClickFast(resolveLocator(page, step.selector()));
-
-        if (!ok && step.coords() != null) {
-            Locator healed = null;
-            try { healed = healSelector(page, step.coords().x(), step.coords().y()); } catch (Exception ignore) {}
-            ok = tryClickFast(healed);
+    private boolean isActionable(Locator loc) {
+        try {
+            return loc != null && loc.isVisible() && loc.isEnabled();
+        } catch (Exception e) {
+            return false;
         }
-        if (!ok && step.coords() != null) {
-            page.mouse().move(step.coords().x(), step.coords().y());
-            page.mouse().click(step.coords().x(), step.coords().y());
-        }
-
-        // After click (login etc.), the page likely navigates. Keep waits short but tolerant.
-        try { page.waitForURL(u -> !u.equals(before), new Page.WaitForURLOptions().setTimeout(5000)); } catch (Exception ignore) {}
-        try { page.waitForLoadState(com.microsoft.playwright.options.LoadState.DOMCONTENTLOADED,
-                new Page.WaitForLoadStateOptions().setTimeout(5000)); } catch (Exception ignore) {}
     }
 
-    private void typeWithFallback(Page page, HybridStep step) {
-        boolean ok = tryFocusAndTypeFast(resolveLocator(page, step.selector()), step.text());
-        if (!ok && step.coords() != null) {
-            Locator healed = null;
-            try { healed = healSelector(page, step.coords().x(), step.coords().y()); } catch (Exception ignore) {}
-            ok = tryFocusAndTypeFast(healed, step.text());
+    private boolean coordHasHit(Page page, int x, int y) {
+        try {
+            Object raw = page.evaluate("({x,y})=>{ const el = document.elementFromPoint(x,y); " +
+                            "if(!el) return null; const cs=getComputedStyle(el); " +
+                            "return { tag: el.localName, display: cs.display, visibility: cs.visibility, pe: cs.pointerEvents }; }",
+                    java.util.Map.of("x", x, "y", y));
+            if (raw == null) return false;
+            @SuppressWarnings("unchecked")
+            Map<String,Object> m = (Map<String,Object>) raw;
+            String display = String.valueOf(m.get("display"));
+            String visibility = String.valueOf(m.get("visibility"));
+            String pe = String.valueOf(m.get("pe"));
+            return !"none".equals(display) && !"hidden".equals(visibility) && !"none".equals(pe);
+        } catch (Exception ignore) {
+            return false;
         }
-        if (!ok && step.coords() != null) {
-            page.mouse().click(step.coords().x(), step.coords().y());
-            if (step.text() != null) page.keyboard().type(step.text());
-        }
-        if (Boolean.TRUE.equals(step.pressEnter())) page.keyboard().press("Enter");
     }
 
+    private boolean clickWithFallback(Page page, HybridStep step) {
+        String beforeUrl = safeUrl(page);
+        boolean clicked = false;
+
+        // 1) Selector path
+        Locator loc = resolveLocator(page, step.selector());
+        if (isActionable(loc)) {
+            try {
+                loc.click(new Locator.ClickOptions().setTimeout(1000));
+                clicked = true;
+            } catch (Exception ignore) { /* fallback below */ }
+        }
+
+        // 2) Heal by coords -> locator, then click
+        if (!clicked && step.coords() != null) {
+            Locator healed = null;
+            try { healed = healSelector(page, step.coords().x(), step.coords().y()); } catch (Exception ignore) {}
+            if (isActionable(healed)) {
+                try {
+                    healed.click(new Locator.ClickOptions().setTimeout(1000));
+                    clicked = true;
+                } catch (Exception ignore) { /* fallback below */ }
+            }
+        }
+
+        // 3) Raw coord click only if there is actually a hit-target
+        if (!clicked && step.coords() != null && coordHasHit(page, step.coords().x(), step.coords().y())) {
+            try {
+                page.mouse().move(step.coords().x(), step.coords().y());
+                page.mouse().click(step.coords().x(), step.coords().y());
+                clicked = true;
+            } catch (Exception ignore) { /* will be treated as not clicked */ }
+        }
+
+        // Post-click short waits (navigation or DOM ready)
+        if (clicked) {
+            try { page.waitForURL(u -> !Objects.equals(u, beforeUrl), new Page.WaitForURLOptions().setTimeout(1500)); } catch (Exception ignore) {}
+            try { page.waitForLoadState(LoadState.DOMCONTENTLOADED, new Page.WaitForLoadStateOptions().setTimeout(1500)); } catch (Exception ignore) {}
+        }
+
+        return clicked;
+    }
+    private boolean focusAndType(Locator loc, String text) {
+        if (!isActionable(loc)) return false;
+        try {
+            loc.click(new Locator.ClickOptions().setTimeout(800));
+            if (text != null) {
+                // capture old value if possible
+                String oldVal = null;
+                try { oldVal = loc.inputValue(new Locator.InputValueOptions().setTimeout(200)); } catch (Exception ignore) {}
+                try { loc.fill(text, new Locator.FillOptions().setTimeout(1000)); }
+                catch (Exception e) { loc.type(text, new Locator.TypeOptions().setTimeout(1200)); }
+                // verify value changed for text controls
+                try {
+                    String newVal = loc.inputValue(new Locator.InputValueOptions().setTimeout(200));
+                    if (oldVal != null && Objects.equals(oldVal, newVal)) return false;
+                } catch (Exception ignore) { /* not an input? okay */ }
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean typeWithFallback(Page page, HybridStep step) {
+        boolean typed = false;
+
+        // 1) Selector path
+        Locator loc = resolveLocator(page, step.selector());
+        if (!typed) typed = focusAndType(loc, step.text());
+
+        // 2) Heal by coords -> locator
+        if (!typed && step.coords() != null) {
+            Locator healed = null;
+            try { healed = healSelector(page, step.coords().x(), step.coords().y()); } catch (Exception ignore) {}
+            if (!typed) typed = focusAndType(healed, step.text());
+        }
+
+        // 3) Raw coord focus/type but only if the hit is a text control or contentEditable
+        if (!typed && step.coords() != null && coordHasHit(page, step.coords().x(), step.coords().y())) {
+            try {
+                page.mouse().click(step.coords().x(), step.coords().y());
+                // Verify focus target is text-capable
+                boolean ok = Boolean.TRUE.equals(page.evaluate("() => { " +
+                        "const el = document.activeElement; if (!el) return false;" +
+                        "return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable === true;" +
+                        "}"));
+                if (ok && step.text() != null) {
+                    page.keyboard().type(step.text());
+                    typed = true;
+                }
+            } catch (Exception ignore) {}
+        }
+
+        if (typed && Boolean.TRUE.equals(step.pressEnter())) {
+            try { page.keyboard().press("Enter"); } catch (Exception ignore) {}
+        }
+        return typed;
+    }
+
+
+    private String safeUrl(Page page) {
+        try { return page.url(); } catch (Exception e) { return null; }
+    }
+
+    private Long extractTimeoutMs(Throwable t) {
+        String m = String.valueOf(t.getMessage());
+        int i = m.indexOf("Timeout ");
+        if (i >= 0) {
+            int j = m.indexOf("ms", i);
+            if (j > i) {
+                try { return Long.parseLong(m.substring(i + 8, j).trim()); } catch (Exception ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private String extractPlaywrightCallLog(Throwable t) {
+        String m = String.valueOf(t.getMessage());
+        int i = m.indexOf("Call log:");
+        return i >= 0 ? m.substring(i).trim() : null;
+    }
+
+    private StepFailureReason classifyReason(Throwable t) {
+        String m = String.valueOf(t.getMessage()).toLowerCase();
+        if (m.contains("timeout")) return StepFailureReason.TIMEOUT;
+        if ((m.contains("waiting for") && m.contains("selector")) || m.contains("no node found"))
+            return StepFailureReason.SELECTOR_NOT_FOUND;
+        if (m.contains("execution context was destroyed"))
+            return StepFailureReason.DETACHED_DURING_NAVIGATION;
+        if (m.contains("dialog") || m.contains("alert") || m.contains("prompt"))
+            return StepFailureReason.BLOCKED_BY_DIALOG;
+        if (m.contains("frame") && m.contains("selector")) return StepFailureReason.FRAME_OR_IFRAME_ISSUE;
+        if (m.contains("net::") || m.contains("network")) return StepFailureReason.NETWORK_ERROR;
+        return StepFailureReason.UNKNOWN;
+    }
+
+    private String humanize(HybridStep step, StepFailureReason reason, Throwable t) {
+        return switch (reason) {
+            case TIMEOUT -> "Timed out while waiting for the element or page state.";
+            case SELECTOR_NOT_FOUND -> summarizeTarget(step) + " could not be found on the page.";
+            case DETACHED_DURING_NAVIGATION -> "The page navigated while we were trying to find the element. Try again after the page loads.";
+            case BLOCKED_BY_DIALOG -> "A browser dialog blocked the step. Close it or accept/deny to continue.";
+            case FRAME_OR_IFRAME_ISSUE -> "The target element is inside an iframe or changed frames during the action.";
+            case NETWORK_ERROR -> "A network error occurred during this step.";
+            default -> "Unexpected error: " + t.getClass().getSimpleName();
+        };
+    }
+
+    private String summarizeTarget(HybridStep step) {
+        if (step.selector() != null && step.selector().value() != null) return "Selector \"" + step.selector().value() + "\"";
+        if (step.coords() != null) return "Element near (" + step.coords().x() + "," + step.coords().y() + ")";
+        return "Target element";
+    }
+
+    private static String sanitizeFilename(String name) {
+        String n = (name == null || name.isBlank()) ? "recording" : name.trim();
+        n = Pattern.compile("[\\\\/:*?\"<>|]").matcher(n).replaceAll("_");
+        return n;
+    }
 
     // ---------- DTOs (hybrid flow) ----------
 
     public record StartResult(String sessionId, ScreenshotResponse screenshot) {}
     public record Selector(String strategy, String value) {}
+    public enum StepType { NAVIGATE, CLICK, TYPE, SCROLL, WAIT }
+
     public record HybridStep(
             StepType type,
             String url,
@@ -570,14 +800,64 @@ public class HybridSessionService {
             String label,
             Selector selector
     ) {}
+
     public record HybridStepsEnvelope(String version, String startUrl, java.util.List<HybridStep> steps) {}
+
     public record ReplayReport(int total, int executed, int from, int to, Integer failedAt, String error, ScreenshotResponse finalScreenshot) {}
 
-    // Step-by-step DTOs
+    // Step-by-step DTOs (with diagnostics)
+    public enum StepFailureReason {
+        TIMEOUT, SELECTOR_NOT_FOUND, DETACHED_DURING_NAVIGATION, BLOCKED_BY_DIALOG, FRAME_OR_IFRAME_ISSUE,
+        JS_ERROR, NETWORK_ERROR, PERMISSION_OR_DOWNLOAD_PROMPT, UNKNOWN
+    }
+
     public record StepByStepState(int index, int total, String startUrl) {}
-    public record StepByStepResult(int index, int total, boolean eof, Boolean success, String error, ScreenshotResponse screenshot) {}
+
+    public record StepByStepResult(
+            int index,
+            int total,
+            boolean eof,
+            Boolean success,
+            String error,
+            ScreenshotResponse screenshot,
+            StepFailureReason reason,
+            String pageUrl,
+            String selectorTried,
+            Integer x,
+            Integer y,
+            String callLog,
+            String exceptionType,
+            Long timeoutMs
+    ) {}
+
+    // Basic DTOs used by probe / screenshots
+
+    public record ScreenshotResponse(String base64Png, int width, int height, double deviceScaleFactor) {}
+    public record Viewport(int width, int height, double deviceScaleFactor) {}
+    public record Coords(int x, int y) {}
+
+    public record ElementRect(double x, double y, double width, double height) {}
+    public record ElementMetrics(int offsetWidth, int offsetHeight, int clientWidth, int clientHeight, int scrollWidth, int scrollHeight) {}
+    public record ElementProbeResponse(
+            String tag,
+            String type,
+            String role,
+            String selector,
+            String placeholder,
+            String labelText,
+            String value,
+            String href,
+            boolean contentEditable,
+            ElementRect rect,
+            ElementMetrics metrics,
+            Map<String, String> styles,
+            Map<String, String> placeholderStyle,
+            Map<String, String> attrs,
+            boolean isTextControl
+    ) {}
 
     // ---------- Session holder ----------
+
     static class Session {
         final BrowserContext ctx;
         final Page page;
@@ -608,37 +888,4 @@ public class HybridSessionService {
         ReplayCursor(HybridStepsEnvelope env, int index) { this.env = env; this.index = index; }
         int total() { return env.steps() == null ? 0 : env.steps().size(); }
     }
-
-    // ---------- utils ----------
-    private static String sanitizeFilename(String name) {
-        String n = (name == null || name.isBlank()) ? "recording" : name.trim();
-        // broader sanitize to keep Windows happy
-        n = Pattern.compile("[\\\\/:*?\"<>|]").matcher(n).replaceAll("_");
-        return n;
-    }
-
-    // --- add this helper ---
-    @SuppressWarnings("unchecked")
-    private Map<String, String> evaluateSelectorProbeSafely(Page page, String script, Map<String, Object> args) {
-        for (int attempt = 0; attempt < 2; attempt++) {
-            try {
-                Object raw = page.evaluate(script, args);
-                return (Map<String, String>) raw; // may be null
-            } catch (PlaywrightException ex) {
-                String msg = ex.getMessage();
-                boolean ctxDestroyed = msg != null && msg.toLowerCase().contains("execution context was destroyed");
-                if (!ctxDestroyed || attempt == 1) {
-                    // Not a navigation race OR already retried -> give up
-                    return null;
-                }
-                // We likely hit a navigation; wait briefly for DOM to be ready, then retry once
-                try { page.waitForLoadState(com.microsoft.playwright.options.LoadState.DOMCONTENTLOADED,
-                        new Page.WaitForLoadStateOptions().setTimeout(3000)); } catch (Exception ignore) {}
-            } catch (Exception e) {
-                return null;
-            }
-        }
-        return null;
-    }
-
 }

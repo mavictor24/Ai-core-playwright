@@ -1,0 +1,13 @@
+package com.MCP.playwright.dtos;
+
+public enum StepFailureReason {
+    TIMEOUT,
+    SELECTOR_NOT_FOUND,
+    DETACHED_DURING_NAVIGATION,
+    BLOCKED_BY_DIALOG,
+    FRAME_OR_IFRAME_ISSUE,
+    JS_ERROR,
+    NETWORK_ERROR,
+    PERMISSION_OR_DOWNLOAD_PROMPT,
+    UNKNOWN
+}
