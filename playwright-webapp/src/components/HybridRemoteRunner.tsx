@@ -50,6 +50,8 @@ const api = {
     step: (id: string, step: HybridStep) => fetchJSON<ScreenshotResponse>(`/api/hybrid/sessions/${id}/steps`, { method: "POST", body: JSON.stringify(step) }),
     envelope: (id: string) => fetchJSON<Envelope>(`/api/hybrid/sessions/${id}/steps/envelope`),
     saveOnServer: (id: string, name: string) => fetchJSON<{ path: string }>(`/api/hybrid/sessions/${id}/steps/save?name=${encodeURIComponent(name)}`),
+    skipReplay: (id: string, count?: number) =>
+        fetchJSON<StepByStepResult>(`/api/hybrid/sessions/${id}/replay/skip${count ? `?count=${count}` : ""}`, { method: "POST" }),
 
     // Batch replay (old)
     replayFile: async (id: string, file: File, opts: { from?: number; to?: number; delayMs?: number; stopOnError?: boolean }) => {
@@ -209,6 +211,21 @@ export default function HybridRemoteRunner() {
         }
     };
 
+    const skipStep = async (count = 1) => {
+        if (!sessionId || !sbState) return;
+        setBusy(true);
+        try {
+            const r = await api.skipReplay(sessionId, count);
+            setShot(r.screenshot);
+            setSbState({ index: r.index, total: r.total, startUrl: sbState.startUrl });
+            // Optional toast:
+            if (r.error === "SKIPPED") console.log(`Skipped to step ${r.index + 1}/${r.total}`);
+            if (r.eof) alert("You are at the last step.");
+        } finally {
+            setBusy(false);
+        }
+    };
+
     const cancelTypeDraft = () => setTypeDraft(null);
 
     // Download JSON
@@ -320,6 +337,9 @@ export default function HybridRemoteRunner() {
                     </button>
                     <button onClick={resetStepByStep} disabled={!sessionId || !sbState || busy} style={{ padding: "8px 12px" }}>Reset</button>
                     <button onClick={nextStep} disabled={!sessionId || !sbState || busy} style={{ padding: "8px 12px" }}>Next Step ▶</button>
+                    <button onClick={() => skipStep(1)} disabled={!sessionId || !sbState || busy} style={{ padding: "8px 12px" }}>
+                        Skip Step ⏭
+                    </button>
                     <div style={{ fontSize: 12, color: "#444" }}>
                         {sbState ? <>Step: <b>{sbState.index < 0 ? 0 : sbState.index + 1}</b> / <b>{sbState.total}</b> {sbState.startUrl ? `| Start URL: ${sbState.startUrl}` : ""}</> : "Not loaded"}
                     </div>

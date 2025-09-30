@@ -189,4 +189,10 @@ public class HybridRemoteController {
     private static String urlEncode(String s) {
         return java.net.URLEncoder.encode(s, StandardCharsets.UTF_8).replace("+", "%20");
     }
+
+    @PostMapping(value = "/sessions/{sessionId}/replay/skip", produces = MediaType.APPLICATION_JSON_VALUE)
+    public HybridSessionService.StepByStepResult replaySkip(@PathVariable String sessionId,
+                                                            @RequestParam(name = "count", required = false) Integer count) {
+        return svc.replaySkip(sessionId, count);
+    }
 }

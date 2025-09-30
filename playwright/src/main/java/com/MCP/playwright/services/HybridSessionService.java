@@ -888,4 +888,56 @@ public class HybridSessionService {
         ReplayCursor(HybridStepsEnvelope env, int index) { this.env = env; this.index = index; }
         int total() { return env.steps() == null ? 0 : env.steps().size(); }
     }
+
+    public StepByStepResult replaySkip(String sessionId, Integer count) {
+        Session s = require(sessionId);
+        if (s.replay == null) throw new IllegalStateException("No replay loaded.");
+
+        int total = s.replay.total();
+        if (total == 0) {
+            ScreenshotResponse shot = screenshot(sessionId, false);
+            return new StepByStepResult(
+                    -1,                      // index
+                    0,                       // total
+                    true,                    // eof
+                    null,                    // success
+                    "SKIPPED",               // error
+                    shot,                    // screenshot
+                    null,                    // reason
+                    safeUrl(s.page),         // pageUrl
+                    null,                    // selectorTried
+                    null,                    // x
+                    null,                    // y
+                    null,                    // exceptionType
+                    null,                    // timeoutMs
+                    null                     // callLog
+            );
+        }
+
+        int c = (count == null || count <= 0) ? 1 : count;
+        int next = Math.min(s.replay.index + c, total - 1);
+        s.replay.index = next;
+
+        boolean eof = (s.replay.index >= total - 1);
+        ScreenshotResponse shot = screenshot(sessionId, false);
+
+        return new StepByStepResult(
+                s.replay.index,          // index (after skip)
+                total,                   // total
+                eof,                     // eof
+                null,                    // success -> null means "not executed"
+                "SKIPPED",               // error marker
+                shot,                    // screenshot
+                null,                    // reason
+                safeUrl(s.page),         // pageUrl
+                null,                    // selectorTried
+                null,                    // x
+                null,                    // y
+                null,                    // exceptionType
+                null,                    // timeoutMs
+                null                     // callLog
+        );
+    }
+
+
 }
